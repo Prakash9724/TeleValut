@@ -1,0 +1,40 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --tv-fog: #EDF0F3;
+  --tv-sheet: #FAFBFC;
+  --tv-ink: #1B2433;
+  --tv-slate: #5F6B7C;
+  --tv-rule: #D5DBE2;
+  --tv-marigold: #E3A008;
+  --tv-fault: #C0392B;
+}
+
+.dark {
+  --tv-fog: #161B24;
+  --tv-sheet: #1D2430;
+  --tv-ink: #E6EAF0;
+  --tv-slate: #8B98A9;
+  --tv-rule: #2C3545;
+  --tv-marigold: #E3A008;
+  --tv-fault: #E74C3C;
+}
+
+body {
+  background-color: var(--tv-fog);
+  color: var(--tv-ink);
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Tabular numerals for aligned columns, counters, file sizes, and dates */
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Custom hairline borders */
+.border-rule {
+  border-color: var(--tv-rule);
+}

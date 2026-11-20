@@ -1,0 +1,158 @@
+import React, { Suspense, lazy } from "react";
+import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
+import { AuthProvider, useAuth } from "./lib/auth-context";
+import { ErrorBoundary } from "./components/error-boundary";
+
+// Route-level lazy loading for performance and code-splitting
+const Login = lazy(() => import("./pages/Login"));
+const Drive = lazy(() => import("./pages/Drive"));
+const Photos = lazy(() => import("./pages/Photos"));
+const Uploads = lazy(() => import("./pages/Uploads"));
+const Search = lazy(() => import("./pages/Search"));
+const Recent = lazy(() => import("./pages/Recent"));
+const Favorites = lazy(() => import("./pages/Favorites"));
+const Trash = lazy(() => import("./pages/Trash"));
+const Shared = lazy(() => import("./pages/Shared"));
+const PublicShare = lazy(() => import("./pages/PublicShare"));
+const Settings = lazy(() => import("./pages/Settings"));
+const NotFound = lazy(() => import("./pages/NotFound"));
+
+function PageSkeleton() {
+  return (
+    <div className="min-h-screen bg-tv-fog p-6 animate-pulse select-none" role="status" aria-label="Loading page">
+      <div className="h-8 w-48 bg-tv-rule/60 rounded mb-6" />
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-6">
+        <div className="h-24 bg-tv-sheet border border-tv-rule rounded" />
+        <div className="h-24 bg-tv-sheet border border-tv-rule rounded" />
+        <div className="h-24 bg-tv-sheet border border-tv-rule rounded" />
+      </div>
+      <div className="h-64 bg-tv-sheet border border-tv-rule rounded" />
+    </div>
+  );
+}
+
+function ProtectedRoute({ children }) {
+  const { user, isLoading } = useAuth();
+
+  if (isLoading) {
+    return <PageSkeleton />;
+  }
+
+  if (!user) {
+    return <Navigate to="/login" replace />;
+  }
+
+  return children;
+}
+
+export default function App() {
+  return (
+    <ErrorBoundary>
+      <AuthProvider>
+        <BrowserRouter>
+          <Suspense fallback={<PageSkeleton />}>
+            <Routes>
+              <Route path="/login" element={<Login />} />
+              <Route
+                path="/drive"
+                element={
+                  <ProtectedRoute>
+                    <Drive />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/drive/:folderId"
+                element={
+                  <ProtectedRoute>
+                    <Drive />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/photos"
+                element={
+                  <ProtectedRoute>
+                    <Photos />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/recent"
+                element={
+                  <ProtectedRoute>
+                    <Recent />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/favorites"
+                element={
+                  <ProtectedRoute>
+                    <Favorites />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/search"
+                element={
+                  <ProtectedRoute>
+                    <Search />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/trash"
+                element={
+                  <ProtectedRoute>
+                    <Trash />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/shared"
+                element={
+                  <ProtectedRoute>
+                    <Shared />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/settings"
+                element={
+                  <ProtectedRoute>
+                    <Settings />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/settings/:tab"
+                element={
+                  <ProtectedRoute>
+                    <Settings />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/uploads"
+                element={
+                  <ProtectedRoute>
+                    <Uploads />
+                  </ProtectedRoute>
+                }
+              />
+
+              {/* Public Share Route (No login required) */}
+              <Route path="/s/:token" element={<PublicShare />} />
+
+              {/* 404 Route */}
+              <Route path="/404" element={<NotFound />} />
+              <Route path="/" element={<Navigate to="/drive" replace />} />
+              <Route path="*" element={<NotFound />} />
+            </Routes>
+          </Suspense>
+        </BrowserRouter>
+      </AuthProvider>
+    </ErrorBoundary>
+  );
+}

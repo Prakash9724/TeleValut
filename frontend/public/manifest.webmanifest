@@ -1,0 +1,21 @@
+{
+  "name": "TeleVault — Personal Cloud Storage",
+  "short_name": "TeleVault",
+  "description": "Private, unlimited personal cloud storage backed by your Telegram storage channel.",
+  "start_url": "/drive",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#EDF0F3",
+  "theme_color": "#FAFBFC",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ],
+  "categories": ["productivity", "utilities"]
+}
+

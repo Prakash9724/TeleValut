@@ -1,0 +1,174 @@
+import React, { useEffect, useRef } from "react";
+import { Folder, Download, Edit2, FolderInput, Trash2, Info, Eye, Star, Share2 } from "lucide-react";
+
+export function ContextMenu({
+  position,
+  onClose,
+  onOpen,
+  onPreview,
+  onDownload,
+  onFavorite,
+  onShare,
+  onRename,
+  onMove,
+  onDetails,
+  onDelete,
+  isFolder = false,
+  isFavorite = false,
+}) {
+  const menuRef = useRef(null);
+
+  useEffect(() => {
+    if (!position) return;
+
+    const handleClickOutside = (e) => {
+      if (menuRef.current && !menuRef.current.contains(e.target)) {
+        onClose();
+      }
+    };
+
+    const handleKeyDown = (e) => {
+      if (e.key === "Escape") onClose();
+    };
+
+    document.addEventListener("mousedown", handleClickOutside);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handleClickOutside);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [position, onClose]);
+
+  if (!position) return null;
+
+  // Prevent overflowing viewport
+  const style = {
+    top: Math.min(position.y, window.innerHeight - 300),
+    left: Math.min(position.x, window.innerWidth - 200),
+  };
+
+  return (
+    <div
+      ref={menuRef}
+      style={style}
+      className="fixed z-50 w-48 bg-sheet border border-rule rounded-panel shadow-xl py-1 text-xs text-ink animate-in fade-in zoom-in-95 duration-100"
+    >
+      {isFolder ? (
+        <button
+          type="button"
+          onClick={() => {
+            onClose();
+            onOpen?.();
+          }}
+          className="w-full flex items-center gap-2.5 px-3 py-1.5 hover:bg-fog text-left font-medium"
+        >
+          <Folder className="w-3.5 h-3.5 text-slate" />
+          <span>Open folder</span>
+        </button>
+      ) : (
+        <>
+          <button
+            type="button"
+            onClick={() => {
+              onClose();
+              onPreview?.();
+            }}
+            className="w-full flex items-center gap-2.5 px-3 py-1.5 hover:bg-fog text-left font-medium"
+          >
+            <Eye className="w-3.5 h-3.5 text-slate" />
+            <span>Preview</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              onClose();
+              onDownload?.();
+            }}
+            className="w-full flex items-center gap-2.5 px-3 py-1.5 hover:bg-fog text-left"
+          >
+            <Download className="w-3.5 h-3.5 text-slate" />
+            <span>Download</span>
+          </button>
+        </>
+      )}
+
+      <button
+        type="button"
+        onClick={() => {
+          onClose();
+          onFavorite?.();
+        }}
+        className="w-full flex items-center gap-2.5 px-3 py-1.5 hover:bg-fog text-left"
+      >
+        <Star className={`w-3.5 h-3.5 ${isFavorite ? "text-marigold fill-marigold" : "text-slate"}`} />
+        <span>{isFavorite ? "Remove favorite" : "Add to favorites"}</span>
+      </button>
+
+      <button
+        type="button"
+        onClick={() => {
+          onClose();
+          onShare?.();
+        }}
+        className="w-full flex items-center gap-2.5 px-3 py-1.5 hover:bg-fog text-left"
+      >
+        <Share2 className="w-3.5 h-3.5 text-slate" />
+        <span>Share...</span>
+      </button>
+
+      <button
+        type="button"
+        onClick={() => {
+          onClose();
+          onRename?.();
+        }}
+        className="w-full flex items-center justify-between px-3 py-1.5 hover:bg-fog text-left"
+      >
+        <div className="flex items-center gap-2.5">
+          <Edit2 className="w-3.5 h-3.5 text-slate" />
+          <span>Rename</span>
+        </div>
+        <kbd className="text-[10px] text-slate font-mono">F2</kbd>
+      </button>
+
+      <button
+        type="button"
+        onClick={() => {
+          onClose();
+          onMove?.();
+        }}
+        className="w-full flex items-center gap-2.5 px-3 py-1.5 hover:bg-fog text-left"
+      >
+        <FolderInput className="w-3.5 h-3.5 text-slate" />
+        <span>Move to...</span>
+      </button>
+
+      <button
+        type="button"
+        onClick={() => {
+          onClose();
+          onDetails?.();
+        }}
+        className="w-full flex items-center gap-2.5 px-3 py-1.5 hover:bg-fog text-left"
+      >
+        <Info className="w-3.5 h-3.5 text-slate" />
+        <span>Details</span>
+      </button>
+
+      <div className="my-1 border-t border-rule" />
+
+      <button
+        type="button"
+        onClick={() => {
+          onClose();
+          onDelete?.();
+        }}
+        className="w-full flex items-center gap-2.5 px-3 py-1.5 hover:bg-fault/10 text-fault text-left"
+      >
+        <Trash2 className="w-3.5 h-3.5 text-fault" />
+        <span>Delete</span>
+      </button>
+    </div>
+  );
+}
+
