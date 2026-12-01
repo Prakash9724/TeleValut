@@ -17,6 +17,7 @@ import {
   ChevronDown,
   LogOut,
   ShieldCheck,
+  Lock,
   Menu,
   X,
   HelpCircle,
@@ -28,6 +29,17 @@ import { CommandPalette } from "./command-palette";
 import { KeyboardShortcutsDialog } from "./keyboard-shortcuts-dialog";
 import { OfflineBanner } from "./offline-banner";
 import { LockScreen } from "./lock-screen";
+import { useQuery, useIsFetching } from "@tanstack/react-query";
+import { driveApi } from "../lib/api";
+import { formatBytes } from "../lib/formatters";
+import { SyncPill } from "./sync-pill";
+import { SyncPanel } from "./sync-panel";
+import {
+  m,
+  AnimatePresence,
+  motionEasings,
+  useMotionPreference,
+} from "../lib/motion";
 
 export function AppShell({
   children,
@@ -49,6 +61,7 @@ export function AppShell({
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [isPaletteOpen, setIsPaletteOpen] = useState(false);
   const [isShortcutsOpen, setIsShortcutsOpen] = useState(false);
+  const [isSyncPanelOpen, setIsSyncPanelOpen] = useState(false);
   const pendingGKeyRef = useRef(false);
   const gKeyTimerRef = useRef(null);
 
@@ -57,6 +70,25 @@ export function AppShell({
       return localStorage.getItem("tv_theme") === "dark";
     }
     return false;
+  });
+
+  const { shouldReduceMotion, isSlowMotion } = useMotionPreference();
+  const isFetching = useIsFetching();
+
+  // Load storage usage for sidebar meter
+  const { data: storageStats } = useQuery({
+    queryKey: ["app-shell-storage"],
+    queryFn: async () => {
+      try {
+        const res = await driveApi.getFiles(null);
+        const files = res?.files || [];
+        const totalBytes = files.reduce((acc, f) => acc + (f.size || 0), 0);
+        return { totalBytes, count: files.length };
+      } catch {
+        return null;
+      }
+    },
+    staleTime: 60 * 1000,
   });
 
   // Global Ctrl+K / Cmd+K listener
@@ -135,14 +167,22 @@ export function AppShell({
   }, [navigate]);
 
   const toggleTheme = () => {
-    const nextDark = !isDarkMode;
-    setIsDarkMode(nextDark);
-    if (nextDark) {
-      document.documentElement.classList.add("dark");
-      localStorage.setItem("tv_theme", "dark");
+    const applyTheme = () => {
+      const nextDark = !isDarkMode;
+      setIsDarkMode(nextDark);
+      if (nextDark) {
+        document.documentElement.classList.add("dark");
+        localStorage.setItem("tv_theme", "dark");
+      } else {
+        document.documentElement.classList.remove("dark");
+        localStorage.setItem("tv_theme", "light");
+      }
+    };
+
+    if (typeof document !== "undefined" && document.startViewTransition) {
+      document.startViewTransition(applyTheme);
     } else {
-      document.documentElement.classList.remove("dark");
-      localStorage.setItem("tv_theme", "light");
+      applyTheme();
     }
   };
 
@@ -152,6 +192,7 @@ export function AppShell({
     { label: "Recent", href: "/recent", icon: Clock },
     { label: "Favorites", href: "/favorites", icon: Star },
     { label: "Shared", href: "/shared", icon: Share2 },
+    { label: "Locked folder", href: "/locked", icon: Lock },
     { label: "Trash", href: "/trash", icon: Trash2 },
     { label: "Settings", href: "/settings", icon: SettingsIcon },
   ];
@@ -163,6 +204,15 @@ export function AppShell({
 
       {/* Lock Screen Overlay (Auto-Lock) */}
       <LockScreen />
+
+      {/* Top Thin Loading Bar for Route and Data fetching */}
+      <div
+        className={`fixed top-0 left-0 right-0 h-[2.5px] z-[9999] pointer-events-none transition-opacity duration-200 overflow-hidden ${
+          isFetching > 0 ? "opacity-100" : "opacity-0"
+        }`}
+      >
+        <div className="h-full bg-gradient-to-r from-marigold via-amber-400 to-marigold animate-[loadingBar_1.2s_ease-in-out_infinite] w-full" />
+      </div>
 
       {/* Top Bar */}
       <header className="h-12 bg-sheet border-b border-rule px-4 flex items-center justify-between gap-4 sticky top-0 z-50">
@@ -192,46 +242,58 @@ export function AppShell({
               <ChevronDown className="w-3 h-3 text-sheet/70" />
             </button>
 
-            {newMenuOpen && (
-              <>
-                <div className="fixed inset-0 z-40" onClick={() => setNewMenuOpen(false)} />
-                <div className="absolute left-0 mt-1 w-44 bg-sheet border border-rule rounded-panel shadow-md py-1 z-50 text-xs text-ink">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setNewMenuOpen(false);
-                      onNewFolderClick?.();
+            <AnimatePresence>
+              {newMenuOpen && (
+                <>
+                  <div className="fixed inset-0 z-40" onClick={() => setNewMenuOpen(false)} />
+                  <m.div
+                    initial={shouldReduceMotion ? { opacity: 0 } : { opacity: 0, scale: 0.96 }}
+                    animate={shouldReduceMotion ? { opacity: 1 } : { opacity: 1, scale: 1 }}
+                    exit={shouldReduceMotion ? { opacity: 0 } : { opacity: 0, scale: 0.96 }}
+                    transition={{
+                      duration: isSlowMotion ? 0.12 * 5 : 0.12,
+                      ease: motionEasings.enter,
                     }}
-                    className="w-full flex items-center gap-2.5 px-3 py-2 hover:bg-fog text-left"
+                    style={{ transformOrigin: "top left" }}
+                    className="absolute left-0 mt-1 w-44 bg-sheet border border-rule rounded-panel shadow-md py-1 z-50 text-xs text-ink"
                   >
-                    <FolderPlus className="w-4 h-4 text-slate" />
-                    <span>New folder</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setNewMenuOpen(false);
-                      onUploadFilesClick?.();
-                    }}
-                    className="w-full flex items-center gap-2.5 px-3 py-2 hover:bg-fog text-left"
-                  >
-                    <Upload className="w-4 h-4 text-slate" />
-                    <span>Upload files</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setNewMenuOpen(false);
-                      onUploadFolderClick?.();
-                    }}
-                    className="w-full flex items-center gap-2.5 px-3 py-2 hover:bg-fog text-left"
-                  >
-                    <FolderPlus className="w-4 h-4 text-slate" />
-                    <span>Upload folder</span>
-                  </button>
-                </div>
-              </>
-            )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setNewMenuOpen(false);
+                        onNewFolderClick?.();
+                      }}
+                      className="w-full flex items-center gap-2.5 px-3 py-2 hover:bg-fog text-left btn-press"
+                    >
+                      <FolderPlus className="w-4 h-4 text-slate" />
+                      <span>New folder</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setNewMenuOpen(false);
+                        onUploadFilesClick?.();
+                      }}
+                      className="w-full flex items-center gap-2.5 px-3 py-2 hover:bg-fog text-left btn-press"
+                    >
+                      <Upload className="w-4 h-4 text-slate" />
+                      <span>Upload files</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setNewMenuOpen(false);
+                        onUploadFolderClick?.();
+                      }}
+                      className="w-full flex items-center gap-2.5 px-3 py-2 hover:bg-fog text-left btn-press"
+                    >
+                      <FolderPlus className="w-4 h-4 text-slate" />
+                      <span>Upload folder</span>
+                    </button>
+                  </m.div>
+                </>
+              )}
+            </AnimatePresence>
           </div>
         </div>
 
@@ -248,8 +310,11 @@ export function AppShell({
           </button>
         </div>
 
-        {/* Right Actions: Upload Tray, Theme Toggle, Account Menu */}
+        {/* Right Actions: Sync Pill, Upload Tray, Theme Toggle, Account Menu */}
         <div className="flex items-center gap-2">
+          {/* Persistent Sync Pill (visible on every page) */}
+          <SyncPill onClick={() => setIsSyncPanelOpen(true)} />
+
           {activeUploadsCount > 0 && (
             <button
               type="button"
@@ -293,48 +358,60 @@ export function AppShell({
               <ChevronDown className="w-3 h-3 text-slate" />
             </button>
 
-            {accountMenuOpen && (
-              <>
-                <div className="fixed inset-0 z-40" onClick={() => setAccountMenuOpen(false)} />
-                <div className="absolute right-0 mt-1 w-56 bg-sheet border border-rule rounded-panel shadow-md py-1.5 z-50 text-xs text-ink">
-                  <div className="px-3 py-2 border-b border-rule">
-                    <p className="font-semibold text-ink truncate">{user?.first_name || "TeleVault User"}</p>
-                    <p className="text-slate text-[11px] tabular-nums truncate">{user?.phone_number || ""}</p>
-                    <div className="mt-1 flex items-center gap-1 text-[10px] text-slate">
-                      <ShieldCheck className="w-3 h-3 text-ink" />
-                      <span>Telegram Storage Active</span>
+            <AnimatePresence>
+              {accountMenuOpen && (
+                <>
+                  <div className="fixed inset-0 z-40" onClick={() => setAccountMenuOpen(false)} />
+                  <m.div
+                    initial={shouldReduceMotion ? { opacity: 0 } : { opacity: 0, scale: 0.96 }}
+                    animate={shouldReduceMotion ? { opacity: 1 } : { opacity: 1, scale: 1 }}
+                    exit={shouldReduceMotion ? { opacity: 0 } : { opacity: 0, scale: 0.96 }}
+                    transition={{
+                      duration: isSlowMotion ? 0.12 * 5 : 0.12,
+                      ease: motionEasings.enter,
+                    }}
+                    style={{ transformOrigin: "top right" }}
+                    className="absolute right-0 mt-1 w-56 bg-sheet border border-rule rounded-panel shadow-md py-1.5 z-50 text-xs text-ink"
+                  >
+                    <div className="px-3 py-2 border-b border-rule">
+                      <p className="font-semibold text-ink truncate">{user?.first_name || "TeleVault User"}</p>
+                      <p className="text-slate text-[11px] tabular-nums truncate">{user?.phone_number || ""}</p>
+                      <div className="mt-1 flex items-center gap-1 text-[10px] text-slate">
+                        <ShieldCheck className="w-3 h-3 text-ink" />
+                        <span>Telegram Storage Active</span>
+                      </div>
                     </div>
-                  </div>
 
-                  <Link
-                    to="/settings"
-                    onClick={() => setAccountMenuOpen(false)}
-                    className="flex items-center gap-2 px-3 py-1.5 hover:bg-fog text-left"
-                  >
-                    <SettingsIcon className="w-3.5 h-3.5 text-slate" />
-                    <span>Settings</span>
-                  </Link>
+                    <Link
+                      to="/settings"
+                      onClick={() => setAccountMenuOpen(false)}
+                      className="flex items-center gap-2 px-3 py-1.5 hover:bg-fog text-left btn-press"
+                    >
+                      <SettingsIcon className="w-3.5 h-3.5 text-slate" />
+                      <span>Settings</span>
+                    </Link>
 
-                  <Link
-                    to="/settings/storage"
-                    onClick={() => setAccountMenuOpen(false)}
-                    className="flex items-center gap-2 px-3 py-1.5 hover:bg-fog text-left"
-                  >
-                    <HardDrive className="w-3.5 h-3.5 text-slate" />
-                    <span>Storage Settings</span>
-                  </Link>
+                    <Link
+                      to="/settings/storage"
+                      onClick={() => setAccountMenuOpen(false)}
+                      className="flex items-center gap-2 px-3 py-1.5 hover:bg-fog text-left btn-press"
+                    >
+                      <HardDrive className="w-3.5 h-3.5 text-slate" />
+                      <span>Storage Settings</span>
+                    </Link>
 
-                  <button
-                    type="button"
-                    onClick={() => logout()}
-                    className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-fault/10 text-fault text-left"
-                  >
-                    <LogOut className="w-3.5 h-3.5 text-fault" />
-                    <span>Sign out</span>
-                  </button>
-                </div>
-              </>
-            )}
+                    <button
+                      type="button"
+                      onClick={() => logout()}
+                      className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-fault/10 text-fault text-left btn-press"
+                    >
+                      <LogOut className="w-3.5 h-3.5 text-fault" />
+                      <span>Sign out</span>
+                    </button>
+                  </m.div>
+                </>
+              )}
+            </AnimatePresence>
           </div>
         </div>
       </header>
@@ -357,7 +434,7 @@ export function AppShell({
               : "hidden md:flex z-20"
           }`}
         >
-          <div className="space-y-4 overflow-y-auto">
+          <div className="flex-1 overflow-y-auto space-y-4 min-h-0 pr-1">
             {mobileMenuOpen && (
               <div className="flex md:hidden justify-between items-center px-2 pb-2 border-b border-rule">
                 <span className="text-xs font-semibold">Navigation</span>
@@ -400,8 +477,8 @@ export function AppShell({
             </div>
           </div>
 
-          {/* Storage Meter */}
-          <div className="pt-3 border-t border-rule">
+          {/* Storage Usage Meter (Professional, Sentence Case, Guaranteed visible on 768px viewports) */}
+          <div className="pt-3 border-t border-rule shrink-0">
             <Link
               to="/settings/storage"
               onClick={() => setMobileMenuOpen(false)}
@@ -409,18 +486,52 @@ export function AppShell({
             >
               <div className="flex items-center justify-between text-[11px] mb-1.5 text-slate">
                 <span>Storage</span>
-                <span className="tabular-nums font-medium text-ink">Free & Unlimited</span>
+                <span className="tabular-nums font-medium text-ink">
+                  {storageStats?.totalBytes != null
+                    ? `${formatBytes(storageStats.totalBytes)} used`
+                    : storageStats?.count != null
+                    ? `${storageStats.count} files`
+                    : "0 B used"}
+                </span>
               </div>
-              <div className="w-full h-1.5 bg-sheet rounded-full overflow-hidden border border-rule">
-                <div className="h-full bg-ink w-1/4 rounded-full" />
+              <div className="w-full h-1 bg-sheet rounded-full overflow-hidden border border-rule/60">
+                <div
+                  className="h-full bg-ink rounded-full transition-all"
+                  style={{
+                    width: `${Math.min(
+                      100,
+                      Math.max(
+                        6,
+                        ((storageStats?.totalBytes || 0) / (10 * 1024 * 1024 * 1024)) * 100
+                      )
+                    )}%`,
+                  }}
+                />
               </div>
-              <p className="text-[10px] text-slate mt-1.5">Backed by your Telegram channel</p>
+              <div className="flex items-center justify-between text-[10px] text-slate mt-1.5">
+                <span>Telegram Cloud</span>
+                <span className="hover:underline text-slate hover:text-ink">Settings</span>
+              </div>
             </Link>
           </div>
         </aside>
 
-        {/* Content Area */}
-        {children}
+        {/* Content Area with 180ms cross-fade and 8px vertical shift */}
+        <AnimatePresence mode="wait">
+          <m.main
+            key={location.pathname}
+            initial={shouldReduceMotion ? { opacity: 0 } : { opacity: 0, y: 8 }}
+            animate={shouldReduceMotion ? { opacity: 1 } : { opacity: 1, y: 0 }}
+            exit={shouldReduceMotion ? { opacity: 0 } : { opacity: 0, y: -4 }}
+            transition={{
+              duration: isSlowMotion ? 0.18 * 5 : 0.18,
+              ease: motionEasings.standard,
+            }}
+            className="flex-1 flex overflow-hidden relative"
+          >
+            {children}
+          </m.main>
+        </AnimatePresence>
       </div>
 
       {/* Global Command Palette (Ctrl+K / Cmd+K) */}
@@ -438,6 +549,12 @@ export function AppShell({
       <KeyboardShortcutsDialog
         isOpen={isShortcutsOpen}
         onClose={() => setIsShortcutsOpen(false)}
+      />
+
+      {/* Global Sync / Import Progress Panel */}
+      <SyncPanel
+        isOpen={isSyncPanelOpen}
+        onClose={() => setIsSyncPanelOpen(false)}
       />
     </div>
   );

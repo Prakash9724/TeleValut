@@ -15,12 +15,14 @@ class SendCodeResponse(BaseModel):
 class VerifyCodeRequest(BaseModel):
     phone: str
     code: str
+    keep_signed_in: bool = True
 
 
 class Verify2FARequest(BaseModel):
     password: str
     phone: Optional[str] = None
     qr_id: Optional[str] = None
+    keep_signed_in: bool = True
 
 
 class QRStartResponse(BaseModel):
@@ -30,9 +32,11 @@ class QRStartResponse(BaseModel):
 
 
 class QRStatusResponse(BaseModel):
-    status: str  # "waiting" | "needs_2fa" | "success"
+    status: str  # "waiting" | "needs_2fa" | "needs_totp" | "success"
     access_token: Optional[str] = None
     token_type: str = "bearer"
+    needs_totp: bool = False
+    pre_auth_token: Optional[str] = None
     user: Optional["UserResponse"] = None
 
 
@@ -44,6 +48,7 @@ class UserResponse(BaseModel):
     username: Optional[str] = None
     is_premium: bool = False
     storage_channel_id: Optional[int] = None
+    totp_enabled: bool = False
 
     class Config:
         from_attributes = True
@@ -53,6 +58,9 @@ class AuthResponse(BaseModel):
     access_token: Optional[str] = None
     token_type: str = "bearer"
     needs_2fa: bool = False
+    needs_totp: bool = False
+    pre_auth_token: Optional[str] = None
+    trusted_device_token: Optional[str] = None
     message: str
     user: Optional[UserResponse] = None
 

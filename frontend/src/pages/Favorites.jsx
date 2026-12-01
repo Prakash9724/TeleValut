@@ -27,6 +27,7 @@ export default function Favorites() {
   const [undoToast, setUndoToast] = useState(null);
 
   useEffect(() => {
+    favoritesStore.syncFromServer();
     return favoritesStore.subscribe((updated) => setFavorites([...updated]));
   }, []);
 
@@ -49,7 +50,8 @@ export default function Favorites() {
 
   const handleBulkUnstar = () => {
     selectedIds.forEach((id) => {
-      favoritesStore.toggle({ id });
+      const existing = favorites.find((f) => f.id === id);
+      favoritesStore.toggle(existing || { id });
     });
     setSelectedIds(new Set());
     setUndoToast({ message: "Removed from favorites" });

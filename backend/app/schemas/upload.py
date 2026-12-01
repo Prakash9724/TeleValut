@@ -22,6 +22,10 @@ class UploadInitRequest(BaseModel):
     sha256: str
     folder_id: Optional[str] = None
     keep_both: bool = False
+    is_locked: bool = False
+    encrypted_meta: Optional[str] = None
+    vault_id: Optional[str] = None
+    opaque_name: Optional[str] = None
 
 
 class UploadInitResponse(BaseModel):

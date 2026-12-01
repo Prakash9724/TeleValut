@@ -31,6 +31,8 @@ televault.db
 temp_uploads/
 *.session
 *.session-journal
+data/
+backend/data/
 
 # Logs
 logs/

@@ -1,14 +1,23 @@
 import React, { useState, useEffect } from "react";
 import { useParams, useNavigate, Link } from "react-router-dom";
 import { useAuth } from "../lib/auth-context";
-import { driveApi, authApi } from "../lib/api";
-import { FEATURES, calculateStorageBreakdown } from "../lib/features";
+import { driveApi, authApi, importApi, statsApi, sessionsApi } from "../lib/api";
+import { FEATURES, calculateStorageBreakdown, normalizeServerStorageStats } from "../lib/features";
 import { preferencesStore } from "../lib/preferences";
 import { messages } from "../lib/messages";
 import { formatBytes, maskPhoneNumber, formatDateWithPref } from "../lib/formatters";
 import { FileTypeIcon } from "../features/media/FileTypeIcon";
 import { ConfirmDialog } from "../components/confirm-dialog";
 import { Tooltip } from "../components/tooltip";
+import { ImportWizard } from "../components/import-wizard";
+import { SyncPanel } from "../components/sync-panel";
+import { IndexProtectionCard } from "../components/IndexProtectionCard";
+import { FileHealthCard } from "../components/FileHealthCard";
+import { MirrorsCard } from "../components/MirrorsCard";
+import { TwoFactorAuthCard } from "../components/TwoFactorAuthCard";
+import { LockedFolderSettingsCard } from "../components/LockedFolderSettingsCard";
+import { ActivityLogPanel } from "../components/ActivityLogPanel";
+import { m, AnimatePresence, motionSpring, motionEasings, slowMotionStore } from "../lib/motion";
 import {
   User,
   HardDrive,
@@ -26,6 +35,7 @@ import {
   RefreshCw,
   Info,
   Laptop,
+  DownloadCloud,
 } from "lucide-react";
 
 export default function Settings() {
@@ -35,12 +45,28 @@ export default function Settings() {
 
   const [activeTab, setActiveTab] = useState(tab);
   const [preferences, setPreferences] = useState(preferencesStore.get());
+  const [isSlowMotion, setIsSlowMotion] = useState(slowMotionStore.get());
+
+  useEffect(() => {
+    return slowMotionStore.subscribe((val) => setIsSlowMotion(val));
+  }, []);
 
   // Storage data state
   const [storageData, setStorageData] = useState(null);
   const [isStorageLoading, setIsStorageLoading] = useState(false);
   const [storageFiles, setStorageFiles] = useState([]);
   const [storageFolders, setStorageFolders] = useState([]);
+
+  // Import sources state
+  const [importSources, setImportSources] = useState([]);
+  const [isImportSourcesLoading, setIsImportSourcesLoading] = useState(false);
+  const [showImportWizard, setShowImportWizard] = useState(false);
+  const [syncingSourceId, setSyncingSourceId] = useState(null);
+
+  // Active sessions state
+  const [sessions, setSessions] = useState([]);
+  const [isSessionsLoading, setIsSessionsLoading] = useState(false);
+  const [revokingSessionId, setRevokingSessionId] = useState(null);
 
   // Confirmation dialogs
   const [confirmDialog, setConfirmDialog] = useState({
@@ -81,7 +107,15 @@ export default function Settings() {
   const loadStorageData = async () => {
     setIsStorageLoading(true);
     try {
-      // Load all files (no folder filter) and all folders
+      if (FEATURES.ENABLE_STORAGE_STATS_ENDPOINT) {
+        const serverStats = await statsApi.getStorage();
+        setStorageFiles(serverStats.largest_files || []);
+        setStorageFolders([]);
+        setStorageData(normalizeServerStorageStats(serverStats));
+        return;
+      }
+
+      // Fallback: Load all files (no folder filter) and all folders
       const [filesRes, foldersRes] = await Promise.all([
         driveApi.getFiles(null).catch(() => ({ files: [] })),
         driveApi.getFolders(null).catch(() => []),
@@ -100,6 +134,102 @@ export default function Settings() {
     } finally {
       setIsStorageLoading(false);
     }
+  };
+
+  const loadActiveSessions = async () => {
+    if (!FEATURES.ENABLE_BACKEND_SESSIONS) return;
+    setIsSessionsLoading(true);
+    try {
+      const res = await sessionsApi.list();
+      setSessions(res.sessions || []);
+    } catch {
+      showNotice("Failed to load active sessions.");
+    } finally {
+      setIsSessionsLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (activeTab === "security" && FEATURES.ENABLE_BACKEND_SESSIONS) {
+      loadActiveSessions();
+    }
+  }, [activeTab]);
+
+  const handleRevokeSession = async (sessionId) => {
+    setRevokingSessionId(sessionId);
+    try {
+      await sessionsApi.revoke(sessionId);
+      setSessions((prev) => prev.filter((s) => s.id !== sessionId));
+      showNotice("Session revoked.");
+    } catch {
+      showNotice("Failed to revoke session.");
+    } finally {
+      setRevokingSessionId(null);
+    }
+  };
+
+  const handleRevokeOtherSessions = async () => {
+    try {
+      await sessionsApi.revokeOther();
+      setSessions((prev) => prev.filter((s) => s.is_current));
+      showNotice("All other active sessions revoked.");
+    } catch {
+      showNotice("Failed to revoke other sessions.");
+    }
+  };
+
+  useEffect(() => {
+    if (activeTab === "import") {
+      loadImportSources();
+    }
+  }, [activeTab]);
+
+  const loadImportSources = async () => {
+    setIsImportSourcesLoading(true);
+    try {
+      const res = await importApi.getSources();
+      setImportSources(res || []);
+    } catch {
+      showNotice("Failed to load import sources.");
+    } finally {
+      setIsImportSourcesLoading(false);
+    }
+  };
+
+  const handleSyncSource = async (sourceId) => {
+    setSyncingSourceId(sourceId);
+    try {
+      const res = await importApi.syncSource(sourceId);
+      showNotice(
+        `Sync completed: ${res.new_files_imported} new files, ${res.missing_files_flagged} missing files flagged.`
+      );
+      loadImportSources();
+    } catch (err) {
+      showNotice(err.message || "Sync failed.");
+    } finally {
+      setSyncingSourceId(null);
+    }
+  };
+
+  const handleDisconnectSource = (source) => {
+    setConfirmDialog({
+      isOpen: true,
+      title: `Disconnect "${source.title}"?`,
+      description:
+        "TeleVault will stop syncing this channel. Files currently stored in Telegram will not be affected.",
+      confirmLabel: "Disconnect",
+      isDestructive: true,
+      onConfirm: async () => {
+        try {
+          await importApi.disconnectSource(source.id, false);
+          showNotice(`Disconnected "${source.title}".`);
+          setConfirmDialog((prev) => ({ ...prev, isOpen: false }));
+          loadImportSources();
+        } catch {
+          showNotice("Failed to disconnect source.");
+        }
+      },
+    });
   };
 
   const handleTabChange = (tKey) => {
@@ -161,9 +291,11 @@ export default function Settings() {
       confirmLabel: "Sign Out Everywhere",
       isDestructive: true,
       typedConfirmationPrompt: null,
-      onConfirm: () => {
+      onConfirm: async () => {
+        if (FEATURES.ENABLE_BACKEND_SESSIONS) {
+          await sessionsApi.revokeOther().catch(() => {});
+        }
         logout();
-        window.location.href = "/login";
       },
     });
   };
@@ -193,8 +325,10 @@ export default function Settings() {
   const navItems = [
     { key: "profile", label: messages.settings.tabs.profile, icon: User },
     { key: "storage", label: messages.settings.tabs.storage, icon: HardDrive },
+    { key: "import", label: "Import & Sync", icon: DownloadCloud },
     { key: "security", label: messages.settings.tabs.security, icon: Shield },
     { key: "backup", label: messages.settings.tabs.backup, icon: Database },
+    { key: "activity", label: "Activity Log", icon: Clock },
     { key: "appearance", label: messages.settings.tabs.appearance, icon: Palette },
     { key: "devices", label: messages.settings.tabs.devices, icon: Smartphone },
     { key: "dangerZone", label: messages.settings.tabs.dangerZone, icon: AlertOctagon, isDanger: true },
@@ -243,7 +377,7 @@ export default function Settings() {
       {/* Main Settings Layout */}
       <div className="flex-1 flex flex-col md:flex-row min-h-0 overflow-hidden">
         {/* Mobile Tabs Row (visible on small screens) */}
-        <div className="md:hidden flex items-center gap-1 overflow-x-auto p-2 bg-tv-sheet border-b border-tv-rule shrink-0">
+        <div className="md:hidden flex items-center gap-1 overflow-x-auto p-2 bg-tv-sheet border-b border-tv-rule shrink-0 relative">
           {navItems.map((item) => {
             const Icon = item.icon;
             const isActive = activeTab === item.key;
@@ -252,14 +386,21 @@ export default function Settings() {
                 key={item.key}
                 type="button"
                 onClick={() => handleTabChange(item.key)}
-                className={`flex items-center gap-1.5 px-3 py-1.5 rounded text-xs whitespace-nowrap transition-colors ${
+                className={`relative flex items-center gap-1.5 px-3 py-1.5 rounded text-xs whitespace-nowrap transition-colors ${
                   isActive
-                    ? "bg-tv-fog text-tv-ink font-medium border border-tv-rule"
+                    ? "text-tv-ink font-medium"
                     : "text-tv-slate hover:text-tv-ink hover:bg-tv-fog/60"
                 } ${item.isDanger ? "text-tv-fault" : ""}`}
               >
-                <Icon className="w-3.5 h-3.5" />
-                <span>{item.label}</span>
+                {isActive && (
+                  <m.div
+                    layoutId="settings-mobile-pill"
+                    className="absolute inset-0 bg-tv-fog border border-tv-rule rounded -z-10"
+                    transition={motionSpring}
+                  />
+                )}
+                <Icon className="w-3.5 h-3.5 relative z-10" />
+                <span className="relative z-10">{item.label}</span>
               </button>
             );
           })}
@@ -278,14 +419,21 @@ export default function Settings() {
                 key={item.key}
                 type="button"
                 onClick={() => handleTabChange(item.key)}
-                className={`w-full flex items-center gap-2.5 px-3 py-2 text-xs rounded transition-colors text-left ${
+                className={`relative w-full flex items-center gap-2.5 px-3 py-2 text-xs rounded transition-colors text-left ${
                   isActive
-                    ? "bg-tv-fog text-tv-ink font-medium border border-tv-rule"
-                    : "text-tv-slate hover:text-tv-ink hover:bg-tv-fog/60 border border-transparent"
+                    ? "text-tv-ink font-medium"
+                    : "text-tv-slate hover:text-tv-ink hover:bg-tv-fog/60"
                 } ${item.isDanger && !isActive ? "text-tv-fault hover:text-tv-fault" : ""}`}
               >
-                <Icon className={`w-4 h-4 shrink-0 ${item.isDanger ? "text-tv-fault" : ""}`} />
-                <span>{item.label}</span>
+                {isActive && (
+                  <m.div
+                    layoutId="settings-desktop-pill"
+                    className="absolute inset-0 bg-tv-fog border border-tv-rule rounded -z-10"
+                    transition={motionSpring}
+                  />
+                )}
+                <Icon className={`w-4 h-4 shrink-0 relative z-10 ${item.isDanger ? "text-tv-fault" : ""}`} />
+                <span className="relative z-10">{item.label}</span>
               </button>
             );
           })}
@@ -605,6 +753,148 @@ export default function Settings() {
             </section>
           )}
 
+          {/* IMPORT & SYNC TAB */}
+          {activeTab === "import" && (
+            <section aria-labelledby="import-heading" className="space-y-6">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h2 id="import-heading" className="text-sm font-semibold text-tv-ink">
+                    Import & Sync Channels
+                  </h2>
+                  <p className="text-xs text-tv-slate mt-0.5">
+                    Index existing Telegram channels, groups, or Saved Messages into TeleVault without downloading or re-uploading.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowImportWizard(true)}
+                  className="px-3.5 py-1.5 bg-tv-ink text-tv-sheet rounded text-xs font-medium hover:opacity-90 transition-opacity flex items-center gap-1.5 shadow-sm"
+                >
+                  <DownloadCloud className="w-3.5 h-3.5" />
+                  <span>Connect Channel</span>
+                </button>
+              </div>
+
+              {/* Real-time Sync Progress Panel (full card) */}
+              <SyncPanel isEmbedded={true} />
+
+              {isImportSourcesLoading ? (
+                <div className="py-12 flex flex-col items-center justify-center gap-2 text-tv-slate text-xs">
+                  <RefreshCw className="w-5 h-5 animate-spin text-tv-ink" />
+                  <span>Loading connected channels...</span>
+                </div>
+              ) : importSources.length === 0 ? (
+                <div className="p-8 bg-tv-sheet border border-tv-rule rounded text-center space-y-3">
+                  <div className="w-12 h-12 rounded-full bg-tv-fog border border-tv-rule flex items-center justify-center mx-auto text-tv-slate">
+                    <DownloadCloud className="w-6 h-6 stroke-1 text-tv-ink" />
+                  </div>
+                  <div className="max-w-md mx-auto">
+                    <h3 className="text-xs font-semibold text-tv-ink">No channels connected yet</h3>
+                    <p className="text-[11px] text-tv-slate mt-1 leading-relaxed">
+                      Connect any Telegram channel where you have files stored. TeleVault will index the photos, videos, and documents so you can browse, preview, and organize them seamlessly.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowImportWizard(true)}
+                    className="px-4 py-2 bg-tv-ink text-tv-sheet rounded text-xs font-medium hover:opacity-90 transition-opacity inline-flex items-center gap-1.5"
+                  >
+                    <span>Connect Channel or Group</span>
+                  </button>
+                </div>
+              ) : (
+                <div className="space-y-4">
+                  {importSources.map((source) => (
+                    <div
+                      key={source.id}
+                      className="p-5 bg-tv-sheet border border-tv-rule rounded space-y-4"
+                    >
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div className="flex items-center gap-3">
+                          <div className="w-10 h-10 rounded-full bg-tv-fog border border-tv-rule flex items-center justify-center text-tv-ink font-semibold text-xs shrink-0">
+                            {source.title.slice(0, 2).toUpperCase()}
+                          </div>
+                          <div>
+                            <div className="flex items-center gap-2">
+                              <h3 className="text-xs font-semibold text-tv-ink">{source.title}</h3>
+                              <span className="px-2 py-0.5 text-[10px] rounded bg-tv-fog border border-tv-rule text-tv-slate font-medium capitalize">
+                                {source.status}
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-tv-slate mt-0.5 flex items-center gap-2">
+                              <span>ID: {source.tg_channel_id}</span>
+                              {source.username && <span>• @{source.username}</span>}
+                              <span>• {source.total_files_indexed.toLocaleString()} files indexed</span>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => handleSyncSource(source.id)}
+                            disabled={syncingSourceId === source.id}
+                            className="px-3 h-8 rounded border border-tv-rule bg-tv-sheet hover:bg-tv-fog text-xs font-medium text-tv-ink transition-colors flex items-center gap-1.5 disabled:opacity-50"
+                          >
+                            <RefreshCw
+                              className={`w-3.5 h-3.5 ${
+                                syncingSourceId === source.id ? "animate-spin" : ""
+                              }`}
+                            />
+                            <span>{syncingSourceId === source.id ? "Syncing..." : "Sync now"}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDisconnectSource(source)}
+                            className="px-3 h-8 rounded border border-tv-rule bg-tv-sheet hover:bg-tv-fog text-xs font-medium text-tv-fault transition-colors"
+                          >
+                            Disconnect
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Sync details & Auto-sync options */}
+                      <div className="pt-3 border-t border-tv-rule flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+                        <div className="text-[11px] text-tv-slate flex items-center gap-1.5">
+                          <Clock className="w-3.5 h-3.5 text-tv-slate" />
+                          <span>
+                            Last synced:{" "}
+                            {source.last_synced_at
+                              ? new Date(source.last_synced_at).toLocaleString()
+                              : "Never"}
+                          </span>
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          <span className="text-[11px] text-tv-slate">Auto-sync:</span>
+                          <select
+                            value={source.auto_sync || "off"}
+                            onChange={async (e) => {
+                              const newSync = e.target.value;
+                              try {
+                                await importApi.startImport(source.id, { auto_sync: newSync });
+                                showNotice(`Auto-sync set to ${newSync}`);
+                                loadImportSources();
+                              } catch {
+                                showNotice("Failed to update auto-sync.");
+                              }
+                            }}
+                            className="h-7 px-2 bg-tv-fog border border-tv-rule rounded text-xs text-tv-ink focus:outline-none"
+                          >
+                            <option value="off">Off (Manual)</option>
+                            <option value="15m">Every 15 min</option>
+                            <option value="1h">Every 1 hour</option>
+                            <option value="1d">Every 1 day</option>
+                          </select>
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          )}
+
           {/* SECURITY TAB */}
           {activeTab === "security" && (
             <section aria-labelledby="security-heading" className="space-y-6">
@@ -624,6 +914,11 @@ export default function Settings() {
                   {messages.settings.security.dedicatedAccountReminder}
                 </div>
               </div>
+
+              {/* Tier 1 Two-Factor Authentication & Trusted Devices (T1-4) */}
+              {FEATURES.ENABLE_2FA && (
+                <TwoFactorAuthCard showNotice={showNotice} />
+              )}
 
               {/* Auto-Lock Timer Selection */}
               <div className="p-5 bg-tv-sheet border border-tv-rule rounded space-y-3">
@@ -663,7 +958,7 @@ export default function Settings() {
                   </div>
                   <button
                     type="button"
-                    onClick={handleSignOutEverywhere}
+                    onClick={FEATURES.ENABLE_BACKEND_SESSIONS ? handleRevokeOtherSessions : handleSignOutEverywhere}
                     className="px-2.5 py-1 text-xs border border-tv-rule text-tv-slate hover:text-tv-ink rounded"
                   >
                     {messages.settings.security.signOutAllOthers}
@@ -671,22 +966,82 @@ export default function Settings() {
                 </div>
 
                 <div className="space-y-2">
-                  <div className="p-3 bg-tv-fog/50 border border-tv-rule rounded flex items-center justify-between text-xs">
-                    <div className="flex items-center gap-3">
-                      <Laptop className="w-4 h-4 text-tv-slate" />
-                      <div>
-                        <div className="font-medium text-tv-ink flex items-center gap-2">
-                          <span>Web Browser (Current Device)</span>
-                          <span className="px-1.5 py-0.2 text-[10px] font-medium bg-tv-ink text-tv-sheet rounded">
-                            {messages.settings.security.currentSession}
-                          </span>
+                  {FEATURES.ENABLE_BACKEND_SESSIONS ? (
+                    isSessionsLoading ? (
+                      <div className="p-3 bg-tv-fog/50 border border-tv-rule rounded text-xs text-tv-slate">
+                        Loading active sessions...
+                      </div>
+                    ) : sessions.length === 0 ? (
+                      <div className="p-3 bg-tv-fog/50 border border-tv-rule rounded flex items-center justify-between text-xs">
+                        <div className="flex items-center gap-3">
+                          <Laptop className="w-4 h-4 text-tv-slate" />
+                          <div>
+                            <div className="font-medium text-tv-ink flex items-center gap-2">
+                              <span>Web Browser (Current Device)</span>
+                              <span className="px-1.5 py-0.2 text-[10px] font-medium bg-tv-ink text-tv-sheet rounded">
+                                {messages.settings.security.currentSession}
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-tv-slate mt-0.5">
+                              Active now • Local session
+                            </div>
+                          </div>
                         </div>
-                        <div className="text-[11px] text-tv-slate mt-0.5">
-                          Active now • IP: Local session
+                      </div>
+                    ) : (
+                      sessions.map((s) => (
+                        <div
+                          key={s.id}
+                          className="p-3 bg-tv-fog/50 border border-tv-rule rounded flex items-center justify-between text-xs"
+                        >
+                          <div className="flex items-center gap-3">
+                            <Laptop className="w-4 h-4 text-tv-slate" />
+                            <div>
+                              <div className="font-medium text-tv-ink flex items-center gap-2">
+                                <span>{s.device || "Web Browser"}</span>
+                                {s.is_current && (
+                                  <span className="px-1.5 py-0.2 text-[10px] font-medium bg-tv-ink text-tv-sheet rounded">
+                                    {messages.settings.security.currentSession}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[11px] text-tv-slate mt-0.5">
+                                {s.is_current ? "Active now" : `Last active ${formatDateWithPref(s.last_active, preferences.dateFormat)}`}
+                                {s.ip_address ? ` • IP: ${s.ip_address}` : ""}
+                              </div>
+                            </div>
+                          </div>
+                          {!s.is_current && (
+                            <button
+                              type="button"
+                              disabled={revokingSessionId === s.id}
+                              onClick={() => handleRevokeSession(s.id)}
+                              className="px-2.5 py-1 text-[11px] border border-tv-rule text-red-600 hover:bg-red-50 rounded disabled:opacity-50"
+                            >
+                              {revokingSessionId === s.id ? "Revoking..." : "Revoke"}
+                            </button>
+                          )}
+                        </div>
+                      ))
+                    )
+                  ) : (
+                    <div className="p-3 bg-tv-fog/50 border border-tv-rule rounded flex items-center justify-between text-xs">
+                      <div className="flex items-center gap-3">
+                        <Laptop className="w-4 h-4 text-tv-slate" />
+                        <div>
+                          <div className="font-medium text-tv-ink flex items-center gap-2">
+                            <span>Web Browser (Current Device)</span>
+                            <span className="px-1.5 py-0.2 text-[10px] font-medium bg-tv-ink text-tv-sheet rounded">
+                              {messages.settings.security.currentSession}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-tv-slate mt-0.5">
+                            Active now • IP: Local session
+                          </div>
                         </div>
                       </div>
                     </div>
-                  </div>
+                  )}
                 </div>
 
                 {!FEATURES.ENABLE_BACKEND_SESSIONS && (
@@ -697,25 +1052,10 @@ export default function Settings() {
                 )}
               </div>
 
-              {/* Optional Client-Side Encryption Section */}
-              <div className="bg-tv-sheet border border-tv-rule rounded p-5 space-y-3">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <h3 className="text-xs font-semibold text-tv-ink">
-                      {messages.settings.security.encryptionHeading}
-                    </h3>
-                    <p className="text-[11px] text-tv-slate mt-0.5">
-                      {messages.settings.security.encryptionStatus}
-                    </p>
-                  </div>
-                  <span className="px-2 py-0.5 text-[11px] font-mono text-tv-slate bg-tv-fog border border-tv-rule rounded">
-                    Disabled
-                  </span>
-                </div>
-                <div className="p-3 bg-tv-fog/40 border border-tv-rule rounded text-xs text-tv-slate leading-relaxed">
-                  {messages.settings.security.encryptionWarning}
-                </div>
-              </div>
+              {/* Tier 1 Locked Folder (Client-Side Encryption) T1-5 */}
+              {FEATURES.ENABLE_LOCKED_FOLDER && (
+                <LockedFolderSettingsCard showNotice={showNotice} />
+              )}
             </section>
           )}
 
@@ -740,60 +1080,27 @@ export default function Settings() {
                 </div>
               </div>
 
-              {/* Backup Status Card */}
-              <div className="p-5 bg-tv-sheet border border-tv-rule rounded space-y-4">
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs">
-                  <div>
-                    <span className="text-tv-slate">Last backup:</span>
-                    <div className="font-medium text-tv-ink mt-0.5">Yesterday at 03:00 UTC</div>
-                  </div>
-                  <div>
-                    <span className="text-tv-slate">Index snapshot size:</span>
-                    <div className="font-mono text-tv-ink mt-0.5">2.4 MB</div>
-                  </div>
-                  <div>
-                    <span className="text-tv-slate">Next scheduled run:</span>
-                    <div className="font-medium text-tv-ink mt-0.5">Tomorrow at 03:00 UTC</div>
-                  </div>
-                </div>
+              {/* Tier 1 Redundant Copy & Mirrors (T1-3) */}
+              {FEATURES.ENABLE_MIRRORS && (
+                <MirrorsCard showNotice={showNotice} />
+              )}
 
-                <div className="flex flex-wrap items-center gap-3 pt-3 border-t border-tv-rule">
-                  <button
-                    type="button"
-                    onClick={() => showNotice("Backup request sent. Catalog snapshot saved to Telegram.")}
-                    className="px-4 h-9 bg-tv-ink text-tv-sheet text-xs font-medium rounded hover:opacity-90"
-                  >
-                    {messages.settings.backup.backupNow}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setConfirmDialog({
-                        isOpen: true,
-                        title: "Restore from Database Backup?",
-                        description:
-                          "This will overwrite your existing index catalog with the snapshot. User files stored in Telegram will remain intact.",
-                        confirmLabel: "Restore Snapshot",
-                        isDestructive: true,
-                        typedConfirmationPrompt: "RESTORE",
-                        onConfirm: () => {
-                          setConfirmDialog((prev) => ({ ...prev, isOpen: false }));
-                          showNotice("Catalog restored successfully from snapshot.");
-                        },
-                      });
-                    }}
-                    className="px-4 h-9 border border-tv-rule text-tv-ink text-xs font-medium rounded hover:bg-tv-fog"
-                  >
-                    {messages.settings.backup.restoreBackup}
-                  </button>
-                </div>
+              {/* Tier 1 File Health Card (Continuous Integrity Checks) */}
+              {FEATURES.ENABLE_INTEGRITY_CHECK && (
+                <FileHealthCard showNotice={showNotice} />
+              )}
 
-                {!FEATURES.ENABLE_BACKUP_ENDPOINTS && (
-                  <p className="text-[11px] text-tv-slate italic">
-                    Note: Automated backup snapshots are dispatched directly to your private Telegram storage channel. Backend API endpoints flagged in <code className="font-mono text-tv-ink">docs/BACKEND_GAPS.md</code>.
-                  </p>
-                )}
-              </div>
+              {/* Tier 1 Index Protection Card */}
+              {FEATURES.ENABLE_SELF_HEALING_INDEX && (
+                <IndexProtectionCard showNotice={showNotice} />
+              )}
+            </section>
+          )}
+
+          {/* ACTIVITY TAB (T1-4) */}
+          {activeTab === "activity" && FEATURES.ENABLE_ACTIVITY_LOG && (
+            <section aria-labelledby="activity-heading" className="space-y-6">
+              <ActivityLogPanel showNotice={showNotice} />
             </section>
           )}
 
@@ -892,6 +1199,58 @@ export default function Settings() {
                     <option value="off">Animations Enabled</option>
                   </select>
                 </div>
+
+                {/* 5x Slow Motion (Dev Review Toggle) */}
+                {import.meta.env.DEV && (
+                  <div className="p-4 flex items-center justify-between border-t border-tv-rule">
+                    <div>
+                      <div className="font-medium text-tv-ink">Slow motion (5x)</div>
+                      <div className="text-[11px] text-tv-slate mt-0.5">Development review mode: slows all durations and springs by 5x</div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={isSlowMotion}
+                      onChange={(e) => slowMotionStore.set(e.target.checked)}
+                      className="w-4 h-4 rounded border-tv-rule text-tv-ink focus:ring-0 cursor-pointer accent-tv-ink"
+                    />
+                  </div>
+                )}
+
+                {/* Open Items Interaction Mode */}
+                <div className="p-4 flex items-center justify-between">
+                  <div>
+                    <div className="font-medium text-tv-ink">Open items with</div>
+                    <div className="text-[11px] text-tv-slate mt-0.5">
+                      Choose single-click navigation (OneDrive style) or double-click (Google Drive style)
+                    </div>
+                  </div>
+                  <select
+                    value={preferences.openMode || "single"}
+                    onChange={(e) => handlePreferenceChange("openMode", e.target.value)}
+                    className="h-8 px-2.5 text-xs bg-tv-fog border border-tv-rule rounded text-tv-ink focus:outline-none focus:border-tv-ink"
+                  >
+                    <option value="single">Single click (default)</option>
+                    <option value="double">Double click (Google Drive style)</option>
+                  </select>
+                </div>
+
+                {/* Remember folder listings on this device */}
+                <div className="p-4 flex items-center justify-between">
+                  <div>
+                    <div className="font-medium text-tv-ink">Remember folder listings on this device</div>
+                    <div className="text-[11px] text-tv-slate mt-0.5">
+                      Persists directory metadata in local IndexedDB for instant offline opening
+                    </div>
+                  </div>
+                  <select
+                    value={preferences.rememberFolderListings !== false ? "on" : "off"}
+                    onChange={(e) => handlePreferenceChange("rememberFolderListings", e.target.value === "on")}
+                    className="h-8 px-2.5 text-xs bg-tv-fog border border-tv-rule rounded text-tv-ink focus:outline-none focus:border-tv-ink"
+                  >
+                    <option value="on">Enabled (recommended)</option>
+                    <option value="off">Disabled</option>
+                  </select>
+                </div>
               </div>
             </section>
           )}
@@ -983,6 +1342,13 @@ export default function Settings() {
           )}
         </div>
       </div>
+
+      {/* Import Wizard Dialog */}
+      <ImportWizard
+        isOpen={showImportWizard}
+        onClose={() => setShowImportWizard(false)}
+        onImportComplete={loadImportSources}
+      />
     </div>
   );
 }

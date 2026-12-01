@@ -58,6 +58,10 @@ def test_authenticated_user_me_and_files():
         db.add(user)
         db.commit()
         db.refresh(user)
+    else:
+        user.first_name = "Tester"
+        db.commit()
+        db.refresh(user)
 
     token = create_access_token(data={"sub": str(user.id), "tg_id": user.telegram_user_id})
     headers = {"Authorization": f"Bearer {token}"}
@@ -86,10 +90,17 @@ def test_authenticated_user_me_and_files():
 
 def test_auth_send_code_validation():
     # Calling send-code when API_ID=0 should cleanly return 500 error asking to configure credentials
-    response = client.post("/auth/send-code", json={"phone": "+919999999999"})
-    assert response.status_code == 500
-    assert "TELEGRAM_API_ID" in response.json()["detail"]
-    print("[PASS] POST /auth/send-code correctly detects missing Telegram API credentials.")
+    from app.config import get_settings
+    settings = get_settings()
+    old_id = settings.TELEGRAM_API_ID
+    settings.TELEGRAM_API_ID = 0
+    try:
+        response = client.post("/auth/send-code", json={"phone": "+919999999999"})
+        assert response.status_code == 500
+        assert "TELEGRAM_API_ID" in response.json()["detail"]
+        print("[PASS] POST /auth/send-code correctly detects missing Telegram API credentials.")
+    finally:
+        settings.TELEGRAM_API_ID = old_id
 
 
 if __name__ == "__main__":

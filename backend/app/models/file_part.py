@@ -13,8 +13,12 @@ class FilePart(Base):
     part_index = Column(Integer, nullable=False)
     tg_message_id = Column(BigInteger, nullable=False)
     part_size = Column(BigInteger, nullable=False)
-    part_sha256 = Column(String(64), nullable=False)
+    part_sha256 = Column(String(64), nullable=True)
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)
 
-    file = relationship("File", back_populates="parts")
+    # Integrity check fields (Feature T1-2)
+    last_verified_at = Column(DateTime, nullable=True, index=True)
+    last_check_result = Column(String(32), nullable=True)
+    consecutive_failures = Column(Integer, default=0, nullable=False)
 
+    file = relationship("File", back_populates="parts")

@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { Folder as FolderIcon, Plus, X, ChevronRight, ChevronDown, Check } from "lucide-react";
 import { driveApi } from "../lib/api";
+import { m, AnimatePresence, getDialogTransition } from "../lib/motion";
 
 export function MoveDialog({
   isOpen,
@@ -80,11 +81,15 @@ export function MoveDialog({
     }
   };
 
-  if (!isOpen) return null;
-
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-ink/40 backdrop-blur-xs animate-in fade-in duration-150">
-      <div className="bg-sheet border border-rule rounded-panel max-w-md w-full p-4 shadow-xl text-ink space-y-4">
+    <AnimatePresence>
+      {isOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-ink/40 backdrop-blur-xs">
+          <m.div
+            key="move-dialog"
+            {...getDialogTransition()}
+            className="bg-sheet border border-rule rounded-panel max-w-md w-full p-4 shadow-xl text-ink space-y-4"
+          >
         {/* Header */}
         <div className="flex items-center justify-between pb-3 border-b border-rule">
           <div>
@@ -228,8 +233,10 @@ export function MoveDialog({
             Move here
           </button>
         </div>
-      </div>
+      </m.div>
     </div>
+      )}
+    </AnimatePresence>
   );
 }
 

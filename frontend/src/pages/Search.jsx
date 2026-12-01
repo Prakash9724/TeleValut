@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState, Suspense, lazy } from "react";
 import { useSearchParams, useNavigate } from "react-router-dom";
 import {
   Search as SearchIcon,
@@ -14,15 +14,20 @@ import {
   Folder,
 } from "lucide-react";
 import { AppShell } from "../components/app-shell";
-import { authApi, driveApi } from "../lib/api";
+import { authApi, driveApi, searchApi } from "../lib/api";
 import { parseSearchFilters, filtersToSearchParams, splitMatch } from "../lib/search-utils";
 import { getFileCategory, FileTypeIcon } from "../features/media/FileTypeIcon";
 import { ItemTable } from "../components/item-view/ItemTable";
 import { ItemGrid } from "../components/item-view/ItemGrid";
-import { PreviewOverlay } from "../features/preview/PreviewOverlay";
 import { MoveDialog } from "../components/move-dialog";
 import { UndoToast } from "../components/undo-toast";
 import { FEATURES } from "../lib/features";
+import { SelectionBar } from "../components/selection-bar";
+import { selectionStore, useSelectedCount, useSelectedIds } from "../lib/selection-store";
+
+const PreviewOverlay = lazy(() =>
+  import("../features/preview/PreviewOverlay").then((m) => ({ default: m.PreviewOverlay }))
+);
 
 export default function Search() {
   const [searchParams, setSearchParams] = useSearchParams();
@@ -39,11 +44,30 @@ export default function Search() {
   const [showMoveDialog, setShowMoveDialog] = useState(false);
   const [undoToast, setUndoToast] = useState(null);
 
-  // Load files for client-side search
+  // Load files from server search API or client-side fallback
   const loadData = useCallback(async () => {
     setIsLoading(true);
     setError(null);
     try {
+      if (FEATURES.ENABLE_SERVER_SEARCH) {
+        const [searchRes, foldersRes] = await Promise.all([
+          searchApi.search({
+            q: activeFilters.query,
+            type: activeFilters.type,
+            from: activeFilters.dateFrom,
+            to: activeFilters.dateTo,
+            minSize: activeFilters.minSize,
+            maxSize: activeFilters.maxSize,
+            folderId: activeFilters.folderId,
+            limit: 200,
+          }),
+          driveApi.getFolders().catch(() => []),
+        ]);
+        setAllFiles(searchRes.results || searchRes.files || []);
+        setFolders(Array.isArray(foldersRes) ? foldersRes : foldersRes.folders || []);
+        return;
+      }
+
       const token = authApi.getToken();
       const [filesRes, foldersRes] = await Promise.all([
         fetch("/api/files?limit=500", {
@@ -55,20 +79,24 @@ export default function Search() {
       if (!filesRes.ok) throw new Error("Failed to load files");
       const filesData = await filesRes.json();
       setAllFiles(filesData.files || []);
-      setFolders(foldersRes.folders || []);
+      setFolders(Array.isArray(foldersRes) ? foldersRes : foldersRes.folders || []);
     } catch (err) {
       setError(err.message || "Failed to search");
     } finally {
       setIsLoading(false);
     }
-  }, []);
+  }, [activeFilters]);
 
   useEffect(() => {
     loadData();
   }, [loadData]);
 
-  // Apply filters to files
+  // Apply filters to files (server handles filtering when ENABLE_SERVER_SEARCH is true)
   const filteredResults = useMemo(() => {
+    if (FEATURES.ENABLE_SERVER_SEARCH) {
+      return allFiles;
+    }
+
     const q = activeFilters.query.trim().toLowerCase();
     const type = activeFilters.type;
     const dateFrom = activeFilters.dateFrom ? new Date(activeFilters.dateFrom).getTime() : null;
@@ -263,39 +291,11 @@ export default function Search() {
         )}
 
         {/* Action Bar */}
-        {selectedIds.size > 0 && (
-          <div className="h-11 bg-ink text-sheet px-6 flex items-center justify-between z-20 shrink-0 shadow">
-            <div className="flex items-center gap-3 text-xs">
-              <span className="font-semibold">{selectedIds.size} selected</span>
-              <button
-                type="button"
-                onClick={() => setSelectedIds(new Set())}
-                className="text-sheet/70 hover:text-sheet underline ml-2"
-              >
-                Clear
-              </button>
-            </div>
-
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={handleBulkDownload}
-                className="p-1.5 hover:bg-sheet/20 rounded text-sheet flex items-center gap-1 text-xs"
-              >
-                <Download className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">Download</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowMoveDialog(true)}
-                className="p-1.5 hover:bg-sheet/20 rounded text-sheet flex items-center gap-1 text-xs"
-              >
-                <FolderInput className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">Move</span>
-              </button>
-            </div>
-          </div>
-        )}
+        <SelectionBar
+          allItems={filteredResults}
+          onDownload={handleBulkDownload}
+          onMove={() => setShowMoveDialog(true)}
+        />
 
         {/* Content View */}
         <div className="flex-1 overflow-y-auto">
@@ -345,10 +345,14 @@ export default function Search() {
         </div>
       </div>
 
-      <PreviewOverlay
-        items={filteredResults}
-        onItemDeleted={(id) => setAllFiles((prev) => prev.filter((f) => f.id !== id))}
-      />
+      {searchParams.get("preview") && (
+        <Suspense fallback={null}>
+          <PreviewOverlay
+            items={filteredResults}
+            onItemDeleted={(id) => setAllFiles((prev) => prev.filter((f) => f.id !== id))}
+          />
+        </Suspense>
+      )}
 
       <MoveDialog
         isOpen={showMoveDialog}

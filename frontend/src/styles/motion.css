@@ -1,0 +1,193 @@
+/**
+ * TeleVault Motion System (CSS Tokens & Micro-Interactions)
+ * Strictly follows the TeleVault motion specification:
+ * - Durations: instant 80ms, fast 140ms, base 200ms, slow 320ms
+ * - Easings: standard cubic-bezier(0.2, 0, 0, 1)
+ *            enter    cubic-bezier(0.05, 0.7, 0.1, 1)
+ *            exit     cubic-bezier(0.3, 0, 0.8, 0.15)
+ * - Spring: stiffness 420, damping 42, mass 1 (no bounce/overshoot)
+ */
+
+:root {
+  --tv-duration-instant: 80ms;
+  --tv-duration-fast: 140ms;
+  --tv-duration-base: 200ms;
+  --tv-duration-slow: 320ms;
+
+  --tv-ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --tv-ease-enter: cubic-bezier(0.05, 0.7, 0.1, 1);
+  --tv-ease-exit: cubic-bezier(0.3, 0, 0.8, 0.15);
+}
+
+/* 5x Slow-Motion Mode for Motion Review */
+html.tv-motion-slow {
+  --tv-duration-instant: 400ms;
+  --tv-duration-fast: 700ms;
+  --tv-duration-base: 1000ms;
+  --tv-duration-slow: 1600ms;
+}
+
+/* View Transitions API for theme switch (200ms cross-fade) */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation-duration: var(--tv-duration-base);
+  animation-timing-function: var(--tv-ease-standard);
+}
+
+/* Button Press Feedback: 80ms scale(0.98) and subtle color transition */
+.btn-press {
+  transition: transform var(--tv-duration-instant) var(--tv-ease-standard),
+              background-color var(--tv-duration-instant) var(--tv-ease-standard),
+              color var(--tv-duration-instant) var(--tv-ease-standard),
+              border-color var(--tv-duration-instant) var(--tv-ease-standard);
+}
+
+.btn-press:active {
+  transform: scale(0.98);
+}
+
+/* Icon button quick tint */
+.icon-press {
+  transition: background-color var(--tv-duration-instant) var(--tv-ease-standard),
+              color var(--tv-duration-instant) var(--tv-ease-standard);
+}
+
+/* Row selection background transition */
+.row-selectable {
+  transition: background-color var(--tv-duration-fast) var(--tv-ease-standard);
+}
+
+/* Segmented progress eased width transition */
+.progress-segment-fill {
+  transition: width var(--tv-duration-base) var(--tv-ease-standard),
+              background-color var(--tv-duration-fast) var(--tv-ease-standard);
+}
+
+/* Low-contrast Skeleton Shimmer (1.4s loop, stop on content) */
+@keyframes tv-shimmer {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+
+.skeleton-shimmer {
+  background: linear-gradient(
+    90deg,
+    var(--tv-fog) 0%,
+    var(--tv-sheet) 50%,
+    var(--tv-fog) 100%
+  );
+  background-size: 200% 100%;
+  animation: tv-shimmer 1.4s ease-in-out infinite;
+}
+
+/* Single 120ms horizontal 2px error shake */
+@keyframes tv-shake-2px {
+  0% { transform: translateX(0); }
+  20% { transform: translateX(-2px); }
+  40% { transform: translateX(2px); }
+  60% { transform: translateX(-2px); }
+  80% { transform: translateX(2px); }
+  100% { transform: translateX(0); }
+}
+
+.animate-shake {
+  animation: tv-shake-2px var(--tv-duration-fast) var(--tv-ease-standard);
+}
+
+/* Single 300ms stroke-draw for completion checkmarks */
+@keyframes tv-stroke-draw {
+  from {
+    stroke-dashoffset: 40;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.animate-check-draw {
+  stroke-dasharray: 40;
+  stroke-dashoffset: 40;
+  animation: tv-stroke-draw 300ms var(--tv-ease-enter) forwards;
+}
+
+/* Top Route / Fetch Progress Line */
+@keyframes tv-top-bar {
+  0% { transform: translateX(-100%); }
+  50% { transform: translateX(0); }
+  100% { transform: translateX(100%); }
+}
+
+.top-loading-bar {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: var(--tv-marigold);
+  z-index: 9999;
+  animation: tv-top-bar 1s var(--tv-ease-standard) infinite;
+}
+
+/* First load row stagger animation (first ~12 items, 20ms stagger) */
+@keyframes rowStaggerIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* Reduced Motion Overrides */
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --tv-duration-instant: 0.001ms;
+    --tv-duration-fast: 0.001ms;
+    --tv-duration-base: 0.001ms;
+    --tv-duration-slow: 0.001ms;
+  }
+
+  .btn-press:active {
+    transform: none;
+  }
+
+  .skeleton-shimmer {
+    animation: none;
+    background: var(--tv-fog);
+  }
+
+  .animate-shake {
+    animation: none;
+  }
+
+  .animate-check-draw {
+    animation: none;
+    stroke-dashoffset: 0;
+  }
+}
+
+html.reduce-motion :root,
+html.reduce-motion * {
+  --tv-duration-instant: 0.001ms !important;
+  --tv-duration-fast: 0.001ms !important;
+  --tv-duration-base: 0.001ms !important;
+  --tv-duration-slow: 0.001ms !important;
+  animation-duration: 0.001ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.001ms !important;
+}
+
+html.reduce-motion .btn-press:active {
+  transform: none !important;
+}
+
+html.reduce-motion .skeleton-shimmer {
+  animation: none !important;
+  background: var(--tv-fog) !important;
+}

@@ -20,6 +20,16 @@ from app.schemas.trash import (
     TrashItem,
     TrashListResponse,
 )
+from app.schemas.import_source import (
+    CategoryCount,
+    ChannelDiscoveryItem,
+    ImportConnectRequest,
+    ImportJobProgress,
+    ImportSourceResponse,
+    ImportStartRequest,
+    ScanPreviewResponse,
+    SyncResponse,
+)
 
 __all__ = [
     "SendCodeRequest",
@@ -39,4 +49,12 @@ __all__ = [
     "TrashListResponse",
     "RestoreResponse",
     "EmptyTrashResponse",
+    "ChannelDiscoveryItem",
+    "ImportConnectRequest",
+    "ImportSourceResponse",
+    "CategoryCount",
+    "ScanPreviewResponse",
+    "ImportStartRequest",
+    "ImportJobProgress",
+    "SyncResponse",
 ]

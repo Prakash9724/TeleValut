@@ -4,6 +4,7 @@ import { Search, Folder, Clock, X, ArrowRight } from "lucide-react";
 import { FileTypeIcon } from "../features/media/FileTypeIcon";
 import { splitMatch } from "../lib/search-utils";
 import { authApi } from "../lib/api";
+import { FEATURES } from "../lib/features";
 
 const RECENT_SEARCHES_KEY = "televault_recent_searches";
 
@@ -79,7 +80,19 @@ export function SearchDropdown({ onOpenPalette }) {
     const handler = setTimeout(async () => {
       try {
         const token = authApi.getToken();
-        // Query files list
+        if (FEATURES.ENABLE_SERVER_SEARCH) {
+          const res = await fetch(`/api/search?q=${encodeURIComponent(query.trim())}&limit=6`, {
+            signal,
+            headers: token ? { Authorization: `Bearer ${token}` } : {},
+          });
+          if (!res.ok) throw new Error("Search failed");
+          const data = await res.json();
+          setResults((data.results || data.files || []).slice(0, 6));
+          setSelectedIndex(-1);
+          return;
+        }
+
+        // Fallback: Client filter for autocomplete suggestion dropdown
         const res = await fetch("/api/files?limit=100", {
           signal,
           headers: token ? { Authorization: `Bearer ${token}` } : {},
@@ -88,7 +101,6 @@ export function SearchDropdown({ onOpenPalette }) {
         const data = await res.json();
         const allFiles = data.files || [];
 
-        // Client filter for autocomplete suggestion dropdown
         const qLower = query.trim().toLowerCase();
         const matches = allFiles
           .filter((f) => f.name.toLowerCase().includes(qLower))
@@ -120,11 +132,15 @@ export function SearchDropdown({ onOpenPalette }) {
     navigate(`/search?q=${encodeURIComponent(q)}`);
   };
 
-  const handleSelectFile = (file) => {
-    saveRecentSearch(file.name);
+  const handleSelectFile = (item) => {
+    saveRecentSearch(item.name);
     setRecentSearches(getRecentSearches());
     setIsOpen(false);
-    navigate(`/drive?preview=${file.id}`);
+    if (item.is_folder) {
+      navigate(`/drive?folder=${item.id}`);
+    } else {
+      navigate(`/drive?preview=${item.id}`);
+    }
   };
 
   // Keyboard navigation

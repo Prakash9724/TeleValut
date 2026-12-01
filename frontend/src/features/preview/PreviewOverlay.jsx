@@ -1,6 +1,5 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState, Suspense, lazy } from "react";
 import { useSearchParams } from "react-router-dom";
-import DOMPurify from "dompurify";
 import {
   X,
   ChevronLeft,
@@ -20,7 +19,6 @@ import {
   Pause,
   SkipBack,
   SkipForward,
-  WrapText,
   FileText,
   AlertCircle,
   RefreshCw,
@@ -31,6 +29,12 @@ import { useThumbnail, preloadThumbnail } from "../media/useThumbnail";
 import { FileTypeIcon, getFileCategory } from "../media/FileTypeIcon";
 import { DetailsPanel } from "../../components/details-panel";
 import { ErrorBoundary } from "../../components/error-boundary";
+import { perf } from "../../lib/perf";
+import { favoritesStore } from "../../lib/features";
+import { m, AnimatePresence, motionSpring, motionEasings } from "../../lib/motion";
+
+const PdfViewer = lazy(() => import("./PdfViewer"));
+const TextViewer = lazy(() => import("./TextViewer"));
 
 /**
  * Format helper for bytes
@@ -79,6 +83,19 @@ export function PreviewOverlay({
   const [isLoadingMeta, setIsLoadingMeta] = useState(false);
   const [metaError, setMetaError] = useState(null);
   const [showDetails, setShowDetails] = useState(false);
+  const [isFav, setIsFav] = useState(false);
+
+  useEffect(() => {
+    if (activeItem) {
+      setIsFav(favoritesStore.isFavorite(activeItem.id));
+    }
+  }, [activeItem]);
+
+  const handleToggleFavorite = useCallback(() => {
+    if (!activeItem) return;
+    favoritesStore.toggle(activeItem);
+    setIsFav((v) => !v);
+  }, [activeItem]);
 
   // Store trigger element to restore focus on close
   const triggerElementRef = useRef(null);
@@ -88,6 +105,15 @@ export function PreviewOverlay({
   const currentIndex = items.findIndex((it) => it.id === previewId);
   const hasPrevious = currentIndex > 0;
   const hasNext = currentIndex >= 0 && currentIndex < items.length - 1;
+
+  const prevIndexRef = useRef(currentIndex);
+  const [slideDirection, setSlideDirection] = useState(1);
+  useEffect(() => {
+    if (currentIndex !== prevIndexRef.current) {
+      setSlideDirection(currentIndex > prevIndexRef.current ? 1 : -1);
+      prevIndexRef.current = currentIndex;
+    }
+  }, [currentIndex]);
 
   // Close handler
   const handleClose = useCallback(() => {
@@ -159,14 +185,14 @@ export function PreviewOverlay({
     }
   }, [previewId, items]);
 
-  // Preload neighbouring items
+  // Preload neighbouring items with preview size
   useEffect(() => {
     if (currentIndex >= 0) {
       if (currentIndex > 0) {
-        preloadThumbnail(items[currentIndex - 1].id);
+        preloadThumbnail(items[currentIndex - 1].id, "preview");
       }
       if (currentIndex < items.length - 1) {
-        preloadThumbnail(items[currentIndex + 1].id);
+        preloadThumbnail(items[currentIndex + 1].id, "preview");
       }
     }
   }, [currentIndex, items]);
@@ -188,6 +214,15 @@ export function PreviewOverlay({
       } else if (e.key === "ArrowRight" && hasNext) {
         e.preventDefault();
         navigateTo(currentIndex + 1);
+      } else if (e.key === "i" || e.key === "I") {
+        e.preventDefault();
+        setShowDetails((prev) => !prev);
+      } else if (e.key === "f" || e.key === "F") {
+        e.preventDefault();
+        handleToggleFavorite();
+      } else if (e.key === "Delete") {
+        e.preventDefault();
+        handleDelete();
       }
     };
 
@@ -253,12 +288,16 @@ export function PreviewOverlay({
   if (!previewId) return null;
 
   return (
-    <div
+    <m.div
       ref={overlayRef}
       tabIndex={-1}
       role="dialog"
       aria-modal="true"
       aria-label={`Preview ${activeItem?.name || "file"}`}
+      initial={{ opacity: 0 }}
+      animate={{ opacity: 1 }}
+      exit={{ opacity: 0 }}
+      transition={{ duration: 0.2, ease: motionEasings.standard }}
       className="fixed inset-0 z-50 bg-ink/90 backdrop-blur-sm flex flex-col select-none focus:outline-none"
       onTouchStart={handleTouchStart}
       onTouchEnd={handleTouchEnd}
@@ -302,6 +341,16 @@ export function PreviewOverlay({
           )}
           <button
             type="button"
+            onClick={handleToggleFavorite}
+            className={`p-1.5 rounded hover:bg-fog transition-colors ${
+              isFav ? "text-marigold" : "text-slate hover:text-ink"
+            }`}
+            title="Favourite (F)"
+          >
+            <Star className={`w-4 h-4 ${isFav ? "fill-marigold" : ""}`} />
+          </button>
+          <button
+            type="button"
             onClick={() => setShowDetails((prev) => !prev)}
             className={`p-1.5 rounded transition-colors ${
               showDetails ? "bg-fog text-ink" : "text-slate hover:text-ink hover:bg-fog"
@@ -336,7 +385,7 @@ export function PreviewOverlay({
           </button>
         )}
 
-        {/* Viewer Body */}
+        {/* Viewer Body with 180ms neighbour switch cross-slide */}
         <main className="flex-1 flex items-center justify-center relative overflow-hidden p-2 sm:p-4">
           {isLoadingMeta ? (
             <div className="flex flex-col items-center gap-2 text-sheet/70">
@@ -357,9 +406,29 @@ export function PreviewOverlay({
               </button>
             </div>
           ) : activeItem ? (
-            <ErrorBoundary key={activeItem.id}>
-              <ItemViewer file={activeItem} />
-            </ErrorBoundary>
+            <AnimatePresence mode="popLayout" custom={slideDirection}>
+              <m.div
+                key={activeItem.id}
+                custom={slideDirection}
+                variants={{
+                  enter: (d) => ({ x: d * 40, opacity: 0 }),
+                  center: { x: 0, opacity: 1 },
+                  exit: (d) => ({ x: -d * 40, opacity: 0 }),
+                }}
+                initial="enter"
+                animate="center"
+                exit="exit"
+                transition={{
+                  duration: 0.18,
+                  ease: motionEasings.standard,
+                }}
+                className="w-full h-full flex items-center justify-center"
+              >
+                <ErrorBoundary key={activeItem.id}>
+                  <ItemViewer file={activeItem} />
+                </ErrorBoundary>
+              </m.div>
+            </AnimatePresence>
           ) : null}
         </main>
 
@@ -375,13 +444,51 @@ export function PreviewOverlay({
           </button>
         )}
 
-        {/* Side Details Panel */}
-        {showDetails && activeItem && (
-          <div className="w-80 h-full border-l border-rule bg-sheet shrink-0 z-20 shadow-lg">
-            <DetailsPanel item={activeItem} onClose={() => setShowDetails(false)} />
-          </div>
-        )}
+        {/* Side Details Panel (Slides 280px with image shifting smoothly) */}
+        <AnimatePresence>
+          {showDetails && activeItem && (
+            <m.div
+              key="lightbox-details-panel"
+              initial={{ width: 0, opacity: 0 }}
+              animate={{ width: 280, opacity: 1 }}
+              exit={{ width: 0, opacity: 0 }}
+              transition={motionSpring}
+              className="h-full border-l border-rule bg-sheet shrink-0 z-20 shadow-lg overflow-hidden"
+            >
+              <div className="w-[280px] h-full">
+                <DetailsPanel item={activeItem} onClose={() => setShowDetails(false)} />
+              </div>
+            </m.div>
+          )}
+        </AnimatePresence>
       </div>
+
+      {/* Filmstrip of neighbours */}
+      {items && items.length > 1 && (
+        <div className="h-14 bg-sheet/90 border-t border-rule/50 flex items-center justify-start sm:justify-center px-4 shrink-0 overflow-x-auto gap-2 z-10 scrollbar-none">
+          {items
+            .slice(Math.max(0, currentIndex - 8), Math.min(items.length, currentIndex + 9))
+            .map((it) => {
+              const itIndex = items.findIndex((x) => x.id === it.id);
+              const isCurrent = itIndex === currentIndex;
+              return (
+                <button
+                  key={it.id}
+                  type="button"
+                  onClick={() => navigateTo(itIndex)}
+                  className={`relative w-10 h-10 rounded-[2px] overflow-hidden shrink-0 border transition-all ${
+                    isCurrent
+                      ? "ring-2 ring-marigold border-marigold scale-105 z-10"
+                      : "border-rule/40 opacity-60 hover:opacity-100"
+                  }`}
+                  title={it.name}
+                >
+                  <FilmstripThumb item={it} />
+                </button>
+              );
+            })}
+        </div>
+      )}
 
       {/* Bottom Status Bar */}
       <footer className="h-8 bg-sheet/95 border-t border-rule flex items-center justify-between px-4 text-slate text-xs shrink-0 tabular-nums">
@@ -395,7 +502,35 @@ export function PreviewOverlay({
           ) : null}
         </div>
       </footer>
-    </div>
+    </m.div>
+  );
+}
+
+/**
+ * Authenticated filmstrip neighbour thumbnail (never sends unauthenticated <img> requests)
+ */
+function FilmstripThumb({ item }) {
+  const [failed, setFailed] = useState(false);
+  const token = getToken();
+  const mime = (item?.mime_type || "").toLowerCase();
+  const isMedia = mime.startsWith("image/") || mime.startsWith("video/");
+
+  if (!token || !isMedia || failed) {
+    return (
+      <div className="w-full h-full flex items-center justify-center bg-fog">
+        <FileTypeIcon mimeType={item?.mime_type} fileName={item?.name} size={16} />
+      </div>
+    );
+  }
+
+  return (
+    <img
+      src={`/api/files/${item.id}/thumbnail?size=sm&token=${encodeURIComponent(token)}`}
+      alt=""
+      className="w-full h-full object-cover"
+      loading="lazy"
+      onError={() => setFailed(true)}
+    />
   );
 }
 
@@ -413,10 +548,18 @@ function ItemViewer({ file }) {
     case "audio":
       return <AudioViewer file={file} />;
     case "pdf":
-      return <PdfViewer file={file} />;
+      return (
+        <Suspense fallback={<div className="text-sheet/70 text-xs">Loading PDF viewer...</div>}>
+          <PdfViewer file={file} />
+        </Suspense>
+      );
     case "text":
     case "code":
-      return <TextViewer file={file} />;
+      return (
+        <Suspense fallback={<div className="text-sheet/70 text-xs">Loading text viewer...</div>}>
+          <TextViewer file={file} />
+        </Suspense>
+      );
     default:
       return <FallbackCard file={file} category={category} />;
   }
@@ -439,33 +582,80 @@ function ImageViewer({ file }) {
   const [fullUrl, setFullUrl] = useState(null);
   const [isFullLoading, setIsFullLoading] = useState(true);
 
+  // Original raw file
+  const [isViewingOriginal, setIsViewingOriginal] = useState(false);
+  const [isLoadingOriginal, setIsLoadingOriginal] = useState(false);
+  const [originalUrl, setOriginalUrl] = useState(null);
+
+  const handleLoadOriginal = async () => {
+    setIsLoadingOriginal(true);
+    try {
+      const token = authApi.getToken();
+      const res = await fetch(`/api/files/${file.id}/download`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      if (!res.ok) throw new Error("Failed to load original");
+      const blob = await res.blob();
+      setOriginalUrl(URL.createObjectURL(blob));
+      setIsViewingOriginal(true);
+    } catch {
+      alert("Failed to load original image");
+    } finally {
+      setIsLoadingOriginal(false);
+    }
+  };
+
   useEffect(() => {
+    perf.mark("preview-open-start");
     setZoom(1);
     setRotation(0);
     setPan({ x: 0, y: 0 });
     setIsFullLoading(true);
     setFullUrl(null);
+    setIsViewingOriginal(false);
+    setOriginalUrl(null);
 
-    const token = authApi.getToken();
-    const abort = new AbortController();
+  const token = authApi.getToken();
+  if (!token) {
+    setIsFullLoading(false);
+    return;
+  }
+  const abort = new AbortController();
 
-    fetch(`/api/files/${file.id}/download`, {
-      signal: abort.signal,
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
+  // Prefer preview derived size, fallback to download (note: 202 Pending is res.ok===true!)
+  const url = `/api/files/${file.id}/thumbnail?size=preview`;
+  fetch(url, {
+    signal: abort.signal,
+    headers: { Authorization: `Bearer ${token}` },
+  })
+    .then((res) => {
+      const contentType = (res.headers.get("content-type") || "").toLowerCase();
+      if (!res.ok || res.status === 202 || !contentType.startsWith("image/")) {
+        // Fallback to original download if derived thumbnail is not yet ready
+        return fetch(`/api/files/${file.id}/download`, {
+          signal: abort.signal,
+          headers: { Authorization: `Bearer ${token}` },
+        }).then((r) => {
+          if (!r.ok) throw new Error("Failed to load image");
+          return r.blob();
+        });
+      }
+      return res.blob();
     })
-      .then((res) => {
-        if (!res.ok) throw new Error("Failed to load image");
-        return res.blob();
-      })
-      .then((blob) => {
-        setFullUrl(URL.createObjectURL(blob));
-        setIsFullLoading(false);
-      })
-      .catch((err) => {
-        if (err.name !== "AbortError") {
-          setIsFullLoading(false);
-        }
+    .then((blob) => {
+      if (abort.signal.aborted) return;
+      const objUrl = URL.createObjectURL(blob);
+      setFullUrl(objUrl);
+      setIsFullLoading(false);
+      requestAnimationFrame(() => {
+        perf.measure("preview-first-pixels", "preview-open-start");
       });
+    })
+    .catch((err) => {
+      if (err.name !== "AbortError") {
+        setIsFullLoading(false);
+      }
+    });
 
     return () => {
       abort.abort();
@@ -521,18 +711,30 @@ function ImageViewer({ file }) {
           transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom}) rotate(${rotation}deg)`,
         }}
       >
-        <img
-          src={fullUrl || thumbUrl}
-          alt={file.name}
-          className={`max-w-[90vw] max-h-[80vh] object-contain transition-opacity duration-300 ${
-            fullUrl ? "opacity-100" : "opacity-80 blur-[1px]"
-          }`}
-          draggable={false}
-        />
+        {originalUrl || fullUrl || thumbUrl ? (
+          <img
+            src={originalUrl || fullUrl || thumbUrl}
+            alt={file.name}
+            className={`max-w-[90vw] max-h-[80vh] object-contain transition-opacity duration-300 ${
+              originalUrl || fullUrl ? "opacity-100" : "opacity-80 blur-[1px]"
+            }`}
+            draggable={false}
+          />
+        ) : isFullLoading ? (
+          <div className="flex flex-col items-center gap-2 text-sheet/70">
+            <RefreshCw className="w-6 h-6 animate-spin" />
+            <span className="text-xs">Loading image...</span>
+          </div>
+        ) : (
+          <div className="flex flex-col items-center gap-2 text-sheet/70">
+            <AlertCircle className="w-6 h-6" />
+            <span className="text-xs">Preview unavailable</span>
+          </div>
+        )}
       </div>
 
       {/* Floating Toolbar Controls */}
-      <div className="absolute bottom-4 left-1/2 -translate-x-1/2 bg-sheet/90 backdrop-blur border border-rule rounded-btn px-2 py-1 flex items-center gap-2 text-ink shadow z-10">
+      <div className="absolute bottom-4 left-1/2 -translate-x-1/2 bg-sheet/90 backdrop-blur border border-rule rounded-btn px-2.5 py-1 flex items-center gap-2 text-ink shadow z-10">
         <button
           type="button"
           onClick={() => setZoom((z) => Math.max(0.5, z - 0.25))}
@@ -559,6 +761,20 @@ function ImageViewer({ file }) {
         >
           <RotateCw className="w-3.5 h-3.5" />
         </button>
+        <div className="w-[1px] h-3 bg-rule" />
+        {isViewingOriginal ? (
+          <span className="text-[11px] px-2 py-0.5 rounded bg-marigold/20 text-marigold font-medium">Original</span>
+        ) : (
+          <button
+            type="button"
+            onClick={handleLoadOriginal}
+            disabled={isLoadingOriginal}
+            className="text-[11px] px-2 py-0.5 rounded hover:bg-fog text-ink font-medium transition-colors"
+            title="Download & view full original resolution"
+          >
+            {isLoadingOriginal ? "Loading..." : "View original"}
+          </button>
+        )}
         <button
           type="button"
           onClick={() => {
@@ -584,6 +800,24 @@ function VideoViewer({ file }) {
   const [playbackSpeed, setPlaybackSpeed] = useState(1);
   const [codecError, setCodecError] = useState(false);
   const { blobUrl: posterUrl } = useThumbnail(file);
+
+  const [isControlsVisible, setIsControlsVisible] = useState(true);
+  const idleTimerRef = useRef(null);
+
+  const resetIdleTimer = useCallback(() => {
+    setIsControlsVisible(true);
+    if (idleTimerRef.current) clearTimeout(idleTimerRef.current);
+    idleTimerRef.current = setTimeout(() => {
+      setIsControlsVisible(false);
+    }, 2500);
+  }, []);
+
+  useEffect(() => {
+    resetIdleTimer();
+    return () => {
+      if (idleTimerRef.current) clearTimeout(idleTimerRef.current);
+    };
+  }, [resetIdleTimer]);
 
   const token = authApi.getToken();
   const streamUrl = `/api/files/${file.id}/stream${token ? `?token=${encodeURIComponent(token)}` : ""}`;
@@ -701,7 +935,11 @@ function VideoViewer({ file }) {
   }
 
   return (
-    <div className="relative w-full h-full flex flex-col items-center justify-center p-4">
+    <div
+      onMouseMove={resetIdleTimer}
+      onTouchStart={resetIdleTimer}
+      className="relative w-full h-full flex flex-col items-center justify-center p-4"
+    >
       <video
         ref={videoRef}
         src={streamUrl}
@@ -712,8 +950,12 @@ function VideoViewer({ file }) {
         className="max-w-[90vw] max-h-[75vh] rounded-panel bg-black shadow-lg"
       />
 
-      {/* Speed & PiP controls */}
-      <div className="mt-3 flex items-center gap-2 bg-sheet/90 border border-rule px-3 py-1.5 rounded-btn text-xs text-ink shadow">
+      {/* Speed & PiP controls (auto-fades after 2.5s idle) */}
+      <div
+        className={`mt-3 flex items-center gap-2 bg-sheet/90 border border-rule px-3 py-1.5 rounded-btn text-xs text-ink shadow transition-opacity duration-200 ${
+          isControlsVisible ? "opacity-100" : "opacity-0 pointer-events-none"
+        }`}
+      >
         <span className="text-slate font-medium">Speed:</span>
         {[0.5, 0.75, 1, 1.25, 1.5, 2].map((s) => (
           <button
@@ -867,218 +1109,6 @@ function AudioViewer({ file }) {
           />
         </div>
       </div>
-    </div>
-  );
-}
-
-/**
- * 4. PDF Viewer: Native browser viewer in sandboxed iframe with fallback
- */
-function PdfViewer({ file }) {
-  const [loadError, setLoadError] = useState(false);
-  const token = authApi.getToken();
-  const pdfUrl = `/api/files/${file.id}/download${token ? `?token=${encodeURIComponent(token)}` : ""}#toolbar=1`;
-
-  if (loadError) {
-    return (
-      <div className="bg-sheet rounded-panel p-6 max-w-sm text-center border border-rule shadow">
-        <FileText className="w-10 h-10 text-slate mx-auto mb-2" />
-        <h3 className="text-sm font-semibold text-ink mb-1">{file.name}</h3>
-        <p className="text-xs text-slate mb-4">
-          Browser PDF preview is blocked or not supported. Download the document to view it.
-        </p>
-        <a
-          href={pdfUrl}
-          download={file.name}
-          className="inline-flex items-center gap-2 px-3 py-1.5 bg-ink text-sheet text-xs font-medium rounded-btn hover:opacity-90"
-        >
-          <Download className="w-3.5 h-3.5" />
-          Download PDF
-        </a>
-      </div>
-    );
-  }
-
-  return (
-    <div className="w-full h-full p-2 sm:p-4 flex flex-col">
-      <iframe
-        src={pdfUrl}
-        title={file.name}
-        onError={() => setLoadError(true)}
-        className="w-full h-full rounded-panel border border-rule bg-sheet shadow-lg"
-      />
-    </div>
-  );
-}
-
-/**
- * 5. Text / Code / JSON / Markdown / CSV: Plain text viewer with line numbers & wrap toggle.
- * Loads first 1 MB with notice. DOMPurify for markdown. 500-row table for CSV.
- */
-function TextViewer({ file }) {
-  const [text, setText] = useState("");
-  const [isTruncated, setIsTruncated] = useState(false);
-  const [isLoading, setIsLoading] = useState(true);
-  const [wrapLines, setWrapLines] = useState(false);
-  const [renderMode, setRenderMode] = useState("raw"); // "raw" | "formatted"
-
-  const isMarkdown = file.name.endsWith(".md") || file.name.endsWith(".markdown");
-  const isCsv = file.name.endsWith(".csv");
-
-  useEffect(() => {
-    setIsLoading(true);
-    const token = authApi.getToken();
-
-    fetch(`/api/files/${file.id}/download`, {
-      headers: {
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        Range: "bytes=0-1048576", // First 1 MB
-      },
-    })
-      .then((res) => {
-        if (!res.ok) throw new Error("Failed to load text");
-        if (file.size > 1048576) setIsTruncated(true);
-        return res.text();
-      })
-      .then((data) => {
-        setText(data);
-        setIsLoading(false);
-        if (isMarkdown || isCsv) {
-          setRenderMode("formatted");
-        }
-      })
-      .catch(() => {
-        setIsLoading(false);
-      });
-  }, [file.id, file.size, isMarkdown, isCsv]);
-
-  if (isLoading) {
-    return (
-      <div className="flex flex-col items-center gap-2 text-sheet/70">
-        <RefreshCw className="w-6 h-6 animate-spin" />
-        <span className="text-xs">Loading text preview...</span>
-      </div>
-    );
-  }
-
-  const lines = text.split("\n");
-
-  return (
-    <div className="w-full max-w-4xl h-[80vh] bg-sheet border border-rule rounded-panel flex flex-col shadow-lg overflow-hidden">
-      {/* Viewer Header */}
-      <div className="h-10 px-4 border-b border-rule flex items-center justify-between bg-fog/40 text-xs text-ink shrink-0">
-        <div className="flex items-center gap-2">
-          <span className="font-medium text-slate">
-            {lines.length} lines • {formatFileSize(file.size)}
-          </span>
-          {isTruncated && (
-            <span className="text-[11px] text-marigold font-medium bg-marigold/10 px-1.5 py-0.5 rounded">
-              Showing first 1 MB
-            </span>
-          )}
-        </div>
-
-        <div className="flex items-center gap-2">
-          {(isMarkdown || isCsv) && (
-            <div className="flex items-center border border-rule rounded-btn overflow-hidden">
-              <button
-                type="button"
-                onClick={() => setRenderMode("formatted")}
-                className={`px-2 py-0.5 text-xs ${
-                  renderMode === "formatted" ? "bg-ink text-sheet font-medium" : "text-slate hover:bg-fog"
-                }`}
-              >
-                Formatted
-              </button>
-              <button
-                type="button"
-                onClick={() => setRenderMode("raw")}
-                className={`px-2 py-0.5 text-xs ${
-                  renderMode === "raw" ? "bg-ink text-sheet font-medium" : "text-slate hover:bg-fog"
-                }`}
-              >
-                Raw Text
-              </button>
-            </div>
-          )}
-
-          <button
-            type="button"
-            onClick={() => setWrapLines((w) => !w)}
-            className={`p-1 rounded text-xs flex items-center gap-1 border border-rule ${
-              wrapLines ? "bg-fog text-ink" : "text-slate hover:bg-fog"
-            }`}
-            title="Toggle word wrap"
-          >
-            <WrapText className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">Wrap</span>
-          </button>
-        </div>
-      </div>
-
-      {/* Viewer Content */}
-      <div className="flex-1 overflow-auto p-4 font-mono text-xs text-ink">
-        {renderMode === "formatted" && isMarkdown ? (
-          <div
-            className="prose prose-sm max-w-none text-ink font-sans leading-relaxed"
-            dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(text) }}
-          />
-        ) : renderMode === "formatted" && isCsv ? (
-          <CsvTable rawText={text} />
-        ) : (
-          <div className="flex select-text">
-            {/* Line Numbers */}
-            <div className="select-none pr-4 text-slate/40 text-right tabular-nums border-r border-rule/50 mr-4 shrink-0">
-              {lines.map((_, i) => (
-                <div key={i}>{i + 1}</div>
-              ))}
-            </div>
-            {/* Text lines */}
-            <pre className={`flex-1 m-0 ${wrapLines ? "whitespace-pre-wrap break-all" : "whitespace-pre"}`}>
-              {text}
-            </pre>
-          </div>
-        )}
-      </div>
-    </div>
-  );
-}
-
-/**
- * Clean CSV Table for up to 500 rows
- */
-function CsvTable({ rawText }) {
-  const rows = rawText
-    .split("\n")
-    .slice(0, 500)
-    .map((r) => r.split(","));
-  const headers = rows[0] || [];
-  const bodyRows = rows.slice(1);
-
-  return (
-    <div className="overflow-x-auto font-sans">
-      <table className="w-full border-collapse text-xs text-left">
-        <thead>
-          <tr className="bg-fog/60 border-b border-rule">
-            {headers.map((h, i) => (
-              <th key={i} className="p-2 font-semibold text-slate border-r border-rule/40 last:border-r-0">
-                {h.trim()}
-              </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {bodyRows.map((row, rIdx) => (
-            <tr key={rIdx} className="border-b border-rule/30 hover:bg-fog/30">
-              {row.map((cell, cIdx) => (
-                <td key={cIdx} className="p-2 text-ink border-r border-rule/20 last:border-r-0">
-                  {cell.trim()}
-                </td>
-              ))}
-            </tr>
-          ))}
-        </tbody>
-      </table>
     </div>
   );
 }

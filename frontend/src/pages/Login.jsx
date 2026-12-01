@@ -1,11 +1,14 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useRef, useState, lazy, Suspense } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { AsYouType, parsePhoneNumberFromString } from "libphonenumber-js";
-import { QRCodeSVG } from "qrcode.react";
 import { Eye, EyeOff, ArrowLeft, RefreshCw, CheckCircle2, ShieldAlert } from "lucide-react";
 import { COUNTRIES, DEFAULT_COUNTRY } from "../lib/countries";
-import { authApi } from "../lib/api";
+import { authApi, totpApi, setToken } from "../lib/api";
 import { useAuth } from "../lib/auth-context";
+import { m, AnimatePresence, motionEasings } from "../lib/motion";
+import { KeyRound, ShieldCheck } from "lucide-react";
+
+const LazyQRCode = lazy(() => import("qrcode.react").then((m) => ({ default: m.QRCodeSVG })));
 
 export default function Login() {
   const navigate = useNavigate();
@@ -42,6 +45,14 @@ export default function Login() {
   const [qrId, setQrId] = useState(null);
   const [qrTokenUrl, setQrTokenUrl] = useState(null);
   const [qrExpired, setQrExpired] = useState(false);
+
+  // State 5: TOTP 2FA (Feature T1-4)
+  const [preAuthToken, setPreAuthToken] = useState(null);
+  const [totpDigits, setTotpDigits] = useState(["", "", "", "", "", ""]);
+  const [recoveryCode, setRecoveryCode] = useState("");
+  const [isRecoveryMode, setIsRecoveryMode] = useState(false);
+  const [trustThisDevice, setTrustThisDevice] = useState(true);
+  const totpInputRefs = useRef([]);
 
   // Status & errors
   const [isLoading, setIsLoading] = useState(false);
@@ -152,6 +163,10 @@ export default function Login() {
 
       if (res.needs_2fa) {
         setStep("2fa");
+      } else if (res.needs_totp) {
+        setPreAuthToken(res.pre_auth_token);
+        setStep("totp");
+        setTimeout(() => totpInputRefs.current[0]?.focus(), 100);
       } else if (res.success || res.access_token) {
         finishLogin();
       }
@@ -174,11 +189,92 @@ export default function Login() {
     setErrorMessage(null);
 
     try {
-      const fullPhone = step === "qr" ? undefined : getFullPhoneNumber();
-      await authApi.verify2FA(password, fullPhone, qrId || undefined, keepSignedIn);
-      finishLogin();
+      const fullPhone = qrId ? undefined : getFullPhoneNumber();
+      const res = await authApi.verify2FA(password, fullPhone, qrId || undefined, keepSignedIn);
+      if (res.needs_totp) {
+        setPreAuthToken(res.pre_auth_token);
+        setStep("totp");
+        setTimeout(() => totpInputRefs.current[0]?.focus(), 100);
+      } else {
+        finishLogin();
+      }
     } catch (err) {
       setErrorMessage(err.message || "Incorrect password. Please try again.");
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  // Step 3.5: TOTP 2FA Verification (Feature T1-4)
+  const handleTotpDigitChange = (index, value) => {
+    setErrorMessage(null);
+    const digit = value.replace(/[^\d]/g, "").slice(-1);
+    setTotpDigits((prev) => {
+      const updated = [...prev];
+      updated[index] = digit;
+      if (digit && index === 5 && updated.every((d) => d !== "")) {
+        submitTotp(updated.join(""));
+      }
+      return updated;
+    });
+
+    if (digit && index < 5) {
+      totpInputRefs.current[index + 1]?.focus();
+    }
+  };
+
+  const handleTotpKeyDown = (index, e) => {
+    if (e.key === "Backspace" && !totpDigits[index] && index > 0) {
+      totpInputRefs.current[index - 1]?.focus();
+    }
+  };
+
+  const handleTotpPaste = (e) => {
+    e.preventDefault();
+    const pasted = e.clipboardData.getData("text").replace(/[^\d]/g, "").slice(0, 6);
+    if (!pasted) return;
+
+    const newDigits = ["", "", "", "", "", ""];
+    for (let i = 0; i < pasted.length; i++) {
+      newDigits[i] = pasted[i];
+    }
+    setTotpDigits(newDigits);
+
+    if (pasted.length === 6) {
+      submitTotp(pasted);
+    } else {
+      totpInputRefs.current[Math.min(pasted.length, 5)]?.focus();
+    }
+  };
+
+  const submitTotp = async (codeToSubmit) => {
+    const code = codeToSubmit || (isRecoveryMode ? recoveryCode.trim() : totpDigits.join(""));
+    if (!code) {
+      setErrorMessage("Please enter your verification code.");
+      return;
+    }
+
+    setIsLoading(true);
+    setErrorMessage(null);
+
+    try {
+      const res = await totpApi.verify({
+        code,
+        is_recovery: isRecoveryMode,
+        trust_device: trustThisDevice,
+        device_name: navigator.userAgent.includes("Windows") ? "Windows PC" : "Web Browser",
+        pre_auth_token: preAuthToken,
+      });
+
+      if (res.trusted_device_token) {
+        localStorage.setItem("tv_device_token", res.trusted_device_token);
+      }
+      if (res.access_token) {
+        setToken(res.access_token);
+        finishLogin();
+      }
+    } catch (err) {
+      setErrorMessage(err.message || "Invalid authentication code. Please try again.");
     } finally {
       setIsLoading(false);
     }
@@ -205,21 +301,32 @@ export default function Login() {
   // Poll QR status
   useEffect(() => {
     let timer = null;
+    let inFlight = false;
     if (step === "qr" && qrId && !qrExpired) {
       timer = setInterval(async () => {
+        if (inFlight) return;
+        inFlight = true;
         try {
-          const res = await authApi.checkQR(qrId);
-          if (res.done) {
+          const res = await authApi.checkQR(qrId, keepSignedIn);
+          if (res.status === "needs_2fa" || res.needs_2fa) {
             clearInterval(timer);
-            if (res.needs_2fa) {
-              setStep("2fa");
-            } else {
-              finishLogin();
-            }
+            setStep("2fa");
+          } else if (res.status === "needs_totp" || res.needs_totp) {
+            clearInterval(timer);
+            setPreAuthToken(res.pre_auth_token);
+            setStep("totp");
+            setTimeout(() => totpInputRefs.current[0]?.focus(), 100);
+          } else if (res.status === "success" || res.done || res.access_token) {
+            clearInterval(timer);
+            finishLogin();
           }
-        } catch {
-          clearInterval(timer);
-          setQrExpired(true);
+        } catch (err) {
+          if (err?.status === 404 || err?.status === 400) {
+            clearInterval(timer);
+            setQrExpired(true);
+          }
+        } finally {
+          inFlight = false;
         }
       }, 2000);
     }
@@ -253,6 +360,8 @@ export default function Login() {
                   type="button"
                   onClick={() => {
                     setErrorMessage(null);
+                    setQrId(null);
+                    setQrTokenUrl(null);
                     setStep("phone");
                   }}
                   className="text-xs text-slate hover:text-ink flex items-center gap-1 transition-colors"
@@ -271,9 +380,18 @@ export default function Login() {
               </div>
             )}
 
-            {/* STATE 1: PHONE */}
-            {step === "phone" && (
-              <form onSubmit={handleSendCode} className="space-y-5">
+            {/* Multi-step Form with 16px slide + fade */}
+            <AnimatePresence mode="wait">
+              <m.div
+                key={step}
+                initial={{ opacity: 0, x: 16 }}
+                animate={{ opacity: 1, x: 0 }}
+                exit={{ opacity: 0, x: -16 }}
+                transition={{ duration: 0.18, ease: motionEasings.standard }}
+              >
+                {/* STATE 1: PHONE */}
+                {step === "phone" && (
+                  <form onSubmit={handleSendCode} className="space-y-5">
                 <div>
                   <label className="block text-xs font-medium text-slate mb-1.5">Phone number</label>
                   <div className="flex gap-2">
@@ -363,7 +481,12 @@ export default function Login() {
                     </button>
                   </div>
 
-                  <div className="flex gap-2.5 justify-center py-3" onPaste={handleDigitPaste}>
+                  <div
+                    className={`flex gap-2.5 justify-center py-3 ${
+                      errorMessage ? "animate-shake" : ""
+                    }`}
+                    onPaste={handleDigitPaste}
+                  >
                     {codeDigits.map((digit, idx) => (
                       <input
                         key={idx}
@@ -376,7 +499,9 @@ export default function Login() {
                         value={digit}
                         onChange={(e) => handleDigitChange(idx, e.target.value)}
                         onKeyDown={(e) => handleDigitKeyDown(idx, e)}
-                        className="w-11 h-12 text-center text-lg font-semibold bg-sheet border border-rule rounded-input text-ink focus:outline-none focus:border-ink tabular-nums"
+                        className={`w-11 h-12 text-center text-lg font-semibold bg-sheet border rounded-input text-ink focus:outline-none focus:border-ink tabular-nums transition-all duration-[80ms] ${
+                          digit ? "border-ink scale-100 shadow-xs" : "border-rule scale-[0.98]"
+                        }`}
                       />
                     ))}
                   </div>
@@ -442,6 +567,112 @@ export default function Login() {
               </form>
             )}
 
+            {/* STATE 3.5: TOTP 2FA (Feature T1-4) */}
+            {step === "totp" && (
+              <form onSubmit={(e) => { e.preventDefault(); submitTotp(); }} className="space-y-5">
+                <div>
+                  <div className="flex items-center gap-2 mb-2">
+                    <ShieldCheck className="w-4 h-4 text-ink" />
+                    <label className="text-xs font-semibold text-ink">
+                      Two-Factor Authentication
+                    </label>
+                  </div>
+                  <p className="text-xs text-slate mb-4">
+                    {isRecoveryMode
+                      ? "Enter one of your 8-character single-use recovery codes (e.g. ab12-cd34)."
+                      : "Enter the 6-digit verification code from your authenticator app."}
+                  </p>
+
+                  {!isRecoveryMode ? (
+                    <div
+                      className={`flex gap-2 justify-center py-2 ${
+                        errorMessage ? "animate-shake" : ""
+                      }`}
+                      onPaste={handleTotpPaste}
+                    >
+                      {totpDigits.map((digit, idx) => (
+                        <input
+                          key={idx}
+                          ref={(el) => {
+                            totpInputRefs.current[idx] = el;
+                          }}
+                          type="text"
+                          inputMode="numeric"
+                          maxLength={1}
+                          value={digit}
+                          onChange={(e) => handleTotpDigitChange(idx, e.target.value)}
+                          onKeyDown={(e) => handleTotpKeyDown(idx, e)}
+                          className={`w-10 h-11 text-center text-lg font-semibold bg-sheet border rounded-input text-ink focus:outline-none focus:border-ink tabular-nums transition-all duration-[80ms] ${
+                            digit ? "border-ink scale-100 shadow-xs" : "border-rule scale-[0.98]"
+                          }`}
+                        />
+                      ))}
+                    </div>
+                  ) : (
+                    <div>
+                      <input
+                        type="text"
+                        autoFocus
+                        placeholder="xxxx-xxxx"
+                        value={recoveryCode}
+                        onChange={(e) => setRecoveryCode(e.target.value)}
+                        className="w-full h-10 px-3 font-mono tracking-widest text-center bg-sheet border border-rule rounded-input text-sm text-ink placeholder:text-slate/40 focus:outline-none focus:border-ink"
+                      />
+                    </div>
+                  )}
+                </div>
+
+                {/* Trust this device checkbox */}
+                <label className="flex items-center gap-2 cursor-pointer pt-1">
+                  <input
+                    type="checkbox"
+                    checked={trustThisDevice}
+                    onChange={(e) => setTrustThisDevice(e.target.checked)}
+                    className="w-4 h-4 rounded border-rule text-ink focus:ring-0 cursor-pointer accent-ink"
+                  />
+                  <span className="text-xs text-slate select-none">
+                    Trust this device for 30 days
+                  </span>
+                </label>
+
+                <button
+                  type="submit"
+                  disabled={isLoading || (!isRecoveryMode && totpDigits.some((d) => !d)) || (isRecoveryMode && !recoveryCode.trim())}
+                  className="w-full h-10 bg-ink text-sheet rounded-btn text-xs font-medium hover:opacity-90 transition-opacity disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center gap-2"
+                >
+                  {isLoading ? (
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    "Verify & Sign in"
+                  )}
+                </button>
+
+                <div className="flex items-center justify-between text-xs pt-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsRecoveryMode(!isRecoveryMode);
+                      setErrorMessage(null);
+                    }}
+                    className="text-slate hover:text-ink underline"
+                  >
+                    {isRecoveryMode ? "Use authenticator app code" : "Use a recovery code"}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStep("phone");
+                      setErrorMessage(null);
+                    }}
+                    className="text-slate hover:text-ink"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </form>
+            )}
+
             {/* STATE 4: QR CODE */}
             {step === "qr" && (
               <div className="space-y-5 text-center">
@@ -452,7 +683,9 @@ export default function Login() {
                 <div className="flex justify-center py-2">
                   <div className="p-4 bg-sheet border border-rule rounded-panel shadow-xs relative">
                     {qrTokenUrl ? (
-                      <QRCodeSVG value={qrTokenUrl} size={180} level="M" />
+                      <Suspense fallback={<div className="w-[180px] h-[180px] bg-fog animate-pulse rounded" />}>
+                        <LazyQRCode value={qrTokenUrl} size={180} level="M" />
+                      </Suspense>
                     ) : (
                       <div className="w-44 h-44 flex items-center justify-center">
                         <RefreshCw className="w-6 h-6 animate-spin text-slate" />
@@ -486,6 +719,8 @@ export default function Login() {
                 </p>
               </div>
             )}
+              </m.div>
+            </AnimatePresence>
           </div>
 
           {/* Dedicated Account Security Note */}

@@ -26,6 +26,7 @@ class FolderResponse(BaseModel):
     updated_at: Optional[datetime] = None
     subfolders_count: int = 0
     files_count: int = 0
+    is_favorite: bool = False
 
     class Config:
         from_attributes = True
@@ -36,4 +37,7 @@ class FolderDetailResponse(BaseModel):
     breadcrumbs: List[BreadcrumbItem]
     subfolders: List[FolderResponse]
     files: List["FileResponse"]  # forward ref
+    total_files: int = 0
+    next_cursor: Optional[str] = None
+    has_more: bool = False
 

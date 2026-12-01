@@ -17,6 +17,10 @@ class Settings(BaseSettings):
     JWT_ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24 * 7  # 7 days
     STORAGE_CHANNEL_NAME: str = "TeleVault Storage"
     TEMP_UPLOAD_DIR: str = DEFAULT_TEMP_DIR
+    THUMBNAIL_WORKERS: int = 4
+    ENABLE_SELF_HEALING_INDEX: bool = True
+    ENABLE_AUDIT_LOG: bool = True
+    ENABLE_CAPTION_SYNC: bool = True
 
     model_config = SettingsConfigDict(
         env_file=os.path.join(BASE_DIR, ".env"),

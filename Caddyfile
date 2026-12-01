@@ -1,0 +1,11 @@
+# Caddyfile for local HTTP/2 and TLS acceleration in TeleVault
+# Run: caddy run
+localhost:8443 {
+    tls internal
+
+    # Proxy API traffic to FastAPI backend (port 8000)
+    reverse_proxy /api/* localhost:8000
+
+    # Proxy frontend static assets and HMR to Vite dev server (port 3000)
+    reverse_proxy * localhost:3000
+}

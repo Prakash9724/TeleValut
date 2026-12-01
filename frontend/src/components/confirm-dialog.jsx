@@ -11,6 +11,9 @@ export function ConfirmDialog({
   cancelLabel = "Cancel",
   isDestructive = false,
   typedConfirmationPrompt = null, // string that user must type to enable confirm button
+  checkboxLabel = null,
+  checkboxChecked = false,
+  onCheckboxChange = null,
   onConfirm,
   onCancel,
 }) {
@@ -86,6 +89,21 @@ export function ConfirmDialog({
                 placeholder={typedConfirmationPrompt}
                 className="w-full h-9 px-3 text-sm bg-tv-fog border border-tv-rule rounded text-tv-ink focus:outline-none focus:border-tv-ink font-mono"
               />
+            </div>
+          )}
+
+          {checkboxLabel && (
+            <div className="mb-4 flex items-center gap-2">
+              <input
+                id="confirm-dialog-checkbox"
+                type="checkbox"
+                checked={checkboxChecked}
+                onChange={(e) => onCheckboxChange?.(e.target.checked)}
+                className="w-4 h-4 rounded border-rule text-ink cursor-pointer accent-ink"
+              />
+              <label htmlFor="confirm-dialog-checkbox" className="text-xs text-tv-ink cursor-pointer select-none">
+                {checkboxLabel}
+              </label>
             </div>
           )}
 

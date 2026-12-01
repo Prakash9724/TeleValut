@@ -1,6 +1,6 @@
 import uuid
 from datetime import datetime, timezone
-from sqlalchemy import Column, DateTime, ForeignKey, Integer, String
+from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import relationship
 from app.database import Base
 
@@ -16,8 +16,15 @@ class Folder(Base):
     updated_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
     deleted_at = Column(DateTime, nullable=True, index=True)
 
+    # Locked folder fields (Feature T1-5)
+    is_locked = Column(Boolean, default=False, nullable=False, index=True)
+    vault_id = Column(String(36), nullable=True, index=True)
+    encrypted_meta = Column(Text, nullable=True)
+    is_favorite = Column(Boolean, default=False, nullable=False, index=True)
+
     user = relationship("User", back_populates="folders")
     parent = relationship("Folder", remote_side=[id], back_populates="subfolders")
     subfolders = relationship("Folder", back_populates="parent", cascade="all, delete-orphan")
     files = relationship("File", back_populates="folder")
+    share_links = relationship("ShareLink", back_populates="folder", cascade="all, delete-orphan")
 

@@ -1,5 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { authApi, getToken } from "../../lib/api";
+import { perf } from "../../lib/perf";
+
+let loadedThumbnailsInBatch = 0;
+let batchStartMark = null;
 
 /**
  * LRU Cache for media Blob URLs.
@@ -85,15 +89,26 @@ export const thumbnailCache = new LruBlobCache(250);
 /**
  * Preload a thumbnail or media into the LRU cache in the background.
  */
-export async function preloadThumbnail(fileId) {
+export async function preloadThumbnail(fileId, size = "sm") {
   if (!fileId || thumbnailCache.has(fileId)) return thumbnailCache.get(fileId);
 
   const token = authApi.getToken();
+  if (!token) return null;
   try {
-    const res = await fetch(`/api/files/${fileId}/download`, {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    const res = await fetch(`/api/files/${fileId}/thumbnail?size=${size}`, {
+      headers: { Authorization: `Bearer ${token}` },
     });
-    if (!res.ok) return null;
+    if (!res.ok) {
+      // Fallback
+      const fb = await fetch(`/api/files/${fileId}/download`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!fb.ok) return null;
+      const b = await fb.blob();
+      const u = URL.createObjectURL(b);
+      thumbnailCache.set(fileId, u, b.size);
+      return u;
+    }
     const blob = await res.blob();
     const url = URL.createObjectURL(blob);
     thumbnailCache.set(fileId, url, blob.size);
@@ -152,23 +167,49 @@ export function useThumbnail(file, options = {}) {
     let isCancelled = false;
 
     async function loadWithBackoff() {
+      if (loadedThumbnailsInBatch === 0) {
+        batchStartMark = Date.now();
+      }
+
       while (attempt <= maxRetries && !isCancelled) {
         try {
           const token = authApi.getToken();
-          const res = await fetch(`/api/files/${fileId}/download`, {
+          if (!token) {
+            if (!isCancelled) setIsLoading(false);
+            return;
+          }
+          const t0 = performance.now();
+          let res = await fetch(`/api/files/${fileId}/thumbnail?size=sm`, {
             signal,
-            headers: token ? { Authorization: `Bearer ${token}` } : {},
+            headers: { Authorization: `Bearer ${token}` },
           });
+
+          // If thumbnail endpoint returns 202 (generating) or 404, fallback to download
+          if (!res.ok) {
+            res = await fetch(`/api/files/${fileId}/download`, {
+              signal,
+              headers: { Authorization: `Bearer ${token}` },
+            });
+          }
 
           if (!res.ok) {
             throw new Error(`HTTP ${res.status}`);
           }
 
           const blob = await res.blob();
+          const fetchDur = performance.now() - t0;
+          perf.recordMetric("sm-thumbnail-fetch", fetchDur);
+
           if (isCancelled) return;
 
           const url = URL.createObjectURL(blob);
           thumbnailCache.set(fileId, url, blob.size);
+
+          loadedThumbnailsInBatch++;
+          if (loadedThumbnailsInBatch === 24 && batchStartMark) {
+            const batchDur = Date.now() - batchStartMark;
+            perf.recordMetric("thumbnails-24-loaded", batchDur);
+          }
 
           setBlobUrl(url);
           setIsLoading(false);

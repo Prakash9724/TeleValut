@@ -10,7 +10,8 @@ import {
   RefreshCw,
   Folder,
 } from "lucide-react";
-import { shareStore } from "../lib/features";
+import { FEATURES, shareStore } from "../lib/features";
+import { shareApi } from "../lib/api";
 import { FileTypeIcon } from "../features/media/FileTypeIcon";
 import { useThumbnail } from "../features/media/useThumbnail";
 
@@ -47,27 +48,71 @@ export default function PublicShare() {
     };
   }, []);
 
+  const [unlockToken, setUnlockToken] = useState(null);
+
+  const normalizeServerShare = (data) => {
+    const item = data?.item || {};
+    return {
+      ...data,
+      item_name: item.name || "Shared Item",
+      item_size: item.size || 0,
+      mime_type: item.mime_type || "application/octet-stream",
+      is_folder: Boolean(item.is_folder),
+      files: item.files || [],
+    };
+  };
+
   // Inspect share link
   useEffect(() => {
+    let cancelled = false;
     setState("loading");
     setPasswordError("");
+    setUnlockToken(null);
 
-    // Look up share link from store
+    if (FEATURES.ENABLE_BACKEND_SHARE) {
+      shareApi
+        .getPublic(token)
+        .then((data) => {
+          if (cancelled) return;
+          const normalized = normalizeServerShare(data);
+          setShareData(normalized);
+          document.title = `${normalized.item_name} — TeleVault Shared`;
+          setState("access_granted");
+        })
+        .catch((err) => {
+          if (cancelled) return;
+          if (err.status === 401) {
+            setState("password_required");
+          } else if (err.status === 410) {
+            const msg = (err.message || "").toLowerCase();
+            setState(msg.includes("revoked") ? "revoked" : "expired");
+          } else if (err.status === 429) {
+            setState("rate_limited");
+          } else {
+            setState("not_found");
+          }
+        });
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    // Fallback: Look up share link from client store
     const record = shareStore.getByToken(token);
 
     if (!record) {
       setState("not_found");
-      return;
+      return undefined;
     }
 
     if (record.is_revoked) {
       setState("revoked");
-      return;
+      return undefined;
     }
 
     if (record.expires_at && new Date(record.expires_at).getTime() < Date.now()) {
       setState("expired");
-      return;
+      return undefined;
     }
 
     setShareData(record);
@@ -78,17 +123,44 @@ export default function PublicShare() {
     } else {
       setState("access_granted");
     }
+    return undefined;
   }, [token]);
 
   const handlePasswordSubmit = async (e) => {
     e.preventDefault();
-    if (!shareData || isVerifying) return;
+    if (isVerifying) return;
 
     setIsVerifying(true);
     setPasswordError("");
 
-    // Simulate safe verification with attempt delay
-    await new Promise((r) => setTimeout(r, 600));
+    if (FEATURES.ENABLE_BACKEND_SHARE) {
+      try {
+        const data = await shareApi.verifyPassword(token, password);
+        const normalized = normalizeServerShare(data);
+        setUnlockToken(data.unlock_token || null);
+        setShareData(normalized);
+        document.title = `${normalized.item_name} — TeleVault Shared`;
+        setState("access_granted");
+      } catch (err) {
+        if (err.status === 429) {
+          setPasswordError(err.message || "Too many attempts. Please wait 5 minutes.");
+        } else if (err.status === 410) {
+          const msg = (err.message || "").toLowerCase();
+          setState(msg.includes("revoked") ? "revoked" : "expired");
+        } else {
+          setPasswordError("Incorrect password. Please try again.");
+        }
+      } finally {
+        setIsVerifying(false);
+      }
+      return;
+    }
+
+    if (!shareData) {
+      setIsVerifying(false);
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 400));
 
     if (shareData.password_plain && shareData.password_plain === password) {
       setState("access_granted");
@@ -98,8 +170,15 @@ export default function PublicShare() {
     setIsVerifying(false);
   };
 
-  const handleDownload = () => {
+  const handleDownload = (fileId = null) => {
     if (!shareData) return;
+    if (FEATURES.ENABLE_BACKEND_SHARE) {
+      window.location.href = shareApi.getPublicDownloadUrl(token, {
+        unlock: unlockToken,
+        fileId,
+      });
+      return;
+    }
     if (shareData.file_id) {
       window.location.href = `/api/files/${shareData.file_id}/download`;
     }
@@ -152,6 +231,16 @@ export default function PublicShare() {
             <h2 className="text-sm font-semibold mb-1">Link expired</h2>
             <p className="text-xs text-slate">
               This share link has passed its expiration date.
+            </p>
+          </div>
+        )}
+
+        {state === "rate_limited" && (
+          <div className="bg-sheet border border-rule rounded-panel p-8 max-w-sm w-full text-center shadow-sm">
+            <AlertCircle className="w-10 h-10 text-fault mx-auto mb-3" />
+            <h2 className="text-sm font-semibold mb-1">Too many attempts</h2>
+            <p className="text-xs text-slate">
+              Too many incorrect password attempts. Please wait a few minutes and try again.
             </p>
           </div>
         )}
@@ -227,11 +316,38 @@ export default function PublicShare() {
               {shareData.is_folder ? "Shared Folder" : formatFileSize(shareData.item_size)}
             </p>
 
+            {/* Folder contents list if shared item is a folder */}
+            {shareData.is_folder && shareData.files && shareData.files.length > 0 && (
+              <div className="w-full max-h-56 overflow-y-auto border border-rule rounded mb-5 divide-y divide-rule text-left">
+                {shareData.files.map((child) => (
+                  <div key={child.id} className="flex items-center justify-between px-3 py-2 text-xs hover:bg-fog/60">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <FileTypeIcon mimeType={child.mime_type} fileName={child.name} size={14} />
+                      <span className="truncate font-medium">{child.name}</span>
+                      <span className="text-[11px] text-slate shrink-0 tabular-nums">
+                        {formatFileSize(child.size)}
+                      </span>
+                    </div>
+                    {shareData.allow_download && (
+                      <button
+                        type="button"
+                        onClick={() => handleDownload(child.id)}
+                        className="ml-2 p-1 text-slate hover:text-ink shrink-0"
+                        title={`Download ${child.name}`}
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+
             {/* Actions */}
             {shareData.allow_download && (
               <button
                 type="button"
-                onClick={handleDownload}
+                onClick={() => handleDownload()}
                 className="inline-flex items-center gap-2 px-5 py-2 bg-ink text-sheet text-xs font-semibold rounded-btn hover:opacity-90 transition-opacity"
               >
                 <Download className="w-4 h-4" />

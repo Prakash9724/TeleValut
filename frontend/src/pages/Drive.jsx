@@ -1,6 +1,7 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useParams, useNavigate, Link } from "react-router-dom";
+import React, { useCallback, useEffect, useMemo, useRef, useState, Suspense, lazy } from "react";
+import { useParams, useNavigate, Link, useSearchParams } from "react-router-dom";
 import { useVirtualizer } from "@tanstack/react-virtual";
+import { useQuery } from "@tanstack/react-query";
 import {
   Folder as FolderIcon,
   FileText,
@@ -23,43 +24,75 @@ import {
   AlertCircle,
   RefreshCw,
   X,
+  DownloadCloud,
 } from "lucide-react";
 import { AppShell } from "../components/app-shell";
 import { ContextMenu } from "../components/context-menu";
 import { DetailsPanel } from "../components/details-panel";
 import { MoveDialog } from "../components/move-dialog";
+import { perf } from "../lib/perf";
 import { UndoToast } from "../components/undo-toast";
 import { UploadTray } from "../components/upload-tray";
 import { DuplicateDialog } from "../components/duplicate-dialog";
 import { ShareDialog } from "../components/share-dialog";
-import { PreviewOverlay } from "../features/preview/PreviewOverlay";
 import { FileTypeIcon } from "../features/media/FileTypeIcon";
-import { driveApi } from "../lib/api";
+import { driveApi, getDownloadUrl } from "../lib/api";
 import { uploadManager } from "../lib/upload-manager";
+import { eventSourceStore } from "../lib/event-source";
 import { favoritesStore } from "../lib/features";
+import { queryClient } from "../lib/query-client";
+import { selectionStore, useSelectedCount, useSelectedIds } from "../lib/selection-store";
+import { SelectionBar } from "../components/selection-bar";
+import { ItemRow } from "../components/item-row";
+import { ItemGridTile } from "../components/item-grid-tile";
+import { ConfirmDialog } from "../components/confirm-dialog";
+import { ImportWizard } from "../components/import-wizard";
+import { m, AnimatePresence, motionSpring, motionEasings, getFolderTravelTransition } from "../lib/motion";
+
+const PreviewOverlay = lazy(() =>
+  import("../features/preview/PreviewOverlay").then((m) => ({ default: m.PreviewOverlay }))
+);
+
+function SkeletonRows({ isCompact = false }) {
+  const rowHeight = isCompact ? "h-8" : "h-10";
+  return (
+    <div className="divide-y divide-rule animate-pulse select-none" role="status" aria-label="Loading directory">
+      {Array.from({ length: 8 }).map((_, i) => (
+        <div key={i} className={`grid grid-cols-12 px-4 sm:px-6 items-center ${rowHeight}`}>
+          <div className="col-span-7 flex items-center gap-3">
+            <div className="w-4 h-4 rounded-full bg-rule/50 shrink-0" />
+            <div className="w-4 h-4 rounded bg-rule/50 shrink-0" />
+            <div
+              className="h-3.5 bg-rule/50 rounded"
+              style={{ width: `${Math.floor(25 + ((i * 37) % 50))}%` }}
+            />
+          </div>
+          <div className="col-span-3">
+            <div className="h-3 w-16 bg-rule/40 rounded" />
+          </div>
+          <div className="col-span-2 flex justify-end">
+            <div className="h-3 w-12 bg-rule/40 rounded" />
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
 
 export default function Drive() {
   const navigate = useNavigate();
   const params = useParams();
   const currentFolderId = params.folderId || null;
 
+  const [searchParams] = useSearchParams();
+
+  // Fine-grained selection from store
+  const selectedIds = useSelectedIds();
+  const selectedCount = useSelectedCount();
+
   const [viewMode, setViewMode] = useState("list");
   const [sortField, setSortField] = useState("name");
   const [sortDirection, setSortDirection] = useState("asc");
-
-  const [folderData, setFolderData] = useState({
-    folder: null,
-    breadcrumbs: [{ id: null, name: "Home" }],
-    subfolders: [],
-    files: [],
-  });
-
-  const [isLoading, setIsLoading] = useState(true);
-  const [errorMessage, setErrorMessage] = useState(null);
-
-  // Selection state
-  const [selectedIds, setSelectedIds] = useState(new Set());
-  const lastSelectedIndexRef = useRef(null);
 
   // Inline Rename (F2)
   const [renamingItemId, setRenamingItemId] = useState(null);
@@ -101,6 +134,14 @@ export default function Drive() {
   // Undo Toast
   const [undoAction, setUndoAction] = useState(null);
 
+  // Import wizard and delete confirmation state
+  const [showImportWizard, setShowImportWizard] = useState(false);
+  const [deleteConfirmState, setDeleteConfirmState] = useState({
+    isOpen: false,
+    items: [],
+    deleteFromTelegram: false,
+  });
+
   // Hidden file inputs
   const fileInputRef = useRef(null);
   const folderInputRef = useRef(null);
@@ -111,49 +152,134 @@ export default function Drive() {
     if (saved) setViewMode(saved);
   }, []);
 
+  const [containerWidth, setContainerWidth] = useState(1024);
+
+  useEffect(() => {
+    const el = parentRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        setContainerWidth(Math.max(300, Math.floor(entry.contentRect.width)));
+      }
+    });
+    ro.observe(el);
+    setContainerWidth(Math.max(300, Math.floor(el.clientWidth || 1024)));
+    return () => ro.disconnect();
+  }, []);
+
   const changeViewMode = (mode) => {
-    setViewMode(mode);
+    React.startTransition(() => {
+      setViewMode(mode);
+    });
     localStorage.setItem("tv_view_mode", mode);
   };
 
-  // Load Folder & File Contents
-  const loadContents = useCallback(async () => {
-    setIsLoading(true);
-    setErrorMessage(null);
-    try {
-      if (currentFolderId) {
-        const data = await driveApi.getFolderContents(currentFolderId);
-        setFolderData({
-          folder: data.folder,
-          breadcrumbs: data.breadcrumbs,
-          subfolders: data.subfolders,
-          files: data.files,
-        });
-      } else {
-        const [subfolders, fileRes] = await Promise.all([
-          driveApi.getFolders(null),
-          driveApi.getFiles("root"),
-        ]);
-        setFolderData({
-          folder: null,
-          breadcrumbs: [{ id: null, name: "Home" }],
-          subfolders,
-          files: fileRes.files,
-        });
-      }
-    } catch (err) {
-      setErrorMessage(err.message || "Failed to load directory.");
-    } finally {
-      setIsLoading(false);
+  // Load Folder & File Contents via TanStack Query (30s staleTime, keepPreviousData)
+  const fetchFolderData = useCallback(async () => {
+    perf.mark("folder-open-start");
+    let res;
+    if (currentFolderId) {
+      res = await driveApi.getFolderContents(currentFolderId);
+    } else {
+      const [subfolders, fileRes] = await Promise.all([
+        driveApi.getFolders(null),
+        driveApi.getFiles("root"),
+      ]);
+      res = {
+        folder: null,
+        breadcrumbs: [{ id: null, name: "Home" }],
+        subfolders: subfolders || [],
+        files: fileRes.files || [],
+      };
     }
+    requestAnimationFrame(() => {
+      perf.measure("folder-open", "folder-open-start");
+    });
+    return res;
   }, [currentFolderId]);
 
+  const {
+    data: folderData = {
+      folder: null,
+      breadcrumbs: [{ id: null, name: "Home" }],
+      subfolders: [],
+      files: [],
+    },
+    isLoading,
+    error: queryError,
+    refetch: loadContents,
+  } = useQuery({
+    queryKey: ["folder", currentFolderId || "root"],
+    queryFn: fetchFolderData,
+    staleTime: 30 * 1000,
+    placeholderData: (previousData) => previousData,
+  });
+
+  const errorMessage = queryError ? queryError.message || "Failed to load directory." : null;
+
+  // Optimistic insertion & live updates on upload.done and storage.changed
   useEffect(() => {
-    loadContents();
-    setSelectedIds(new Set());
+    const handleUploaded = (e) => {
+      const file = e.detail?.file;
+      if (file && (file.folder_id === currentFolderId || (!file.folder_id && !currentFolderId))) {
+        queryClient.setQueryData(["folder", currentFolderId || "root"], (old) => {
+          if (!old) return old;
+          const files = old.files || [];
+          if (files.some((f) => f.id === file.id)) return old;
+          return {
+            ...old,
+            files: [file, ...files],
+          };
+        });
+      }
+      loadContents();
+    };
+
+    window.addEventListener("tv:file-uploaded", handleUploaded);
+    const unsubStorage = eventSourceStore.subscribe("storage.changed", () => {
+      loadContents();
+    });
+
+    return () => {
+      window.removeEventListener("tv:file-uploaded", handleUploaded);
+      unsubStorage();
+    };
+  }, [currentFolderId, loadContents]);
+
+  // Prefetch folder listing when pointer hovers for ~120 ms or on focus
+  const prefetchFolder = useCallback((folderId) => {
+    if (!folderId) return;
+    queryClient.prefetchQuery({
+      queryKey: ["folder", folderId],
+      queryFn: () => driveApi.getFolderContents(folderId),
+      staleTime: 30 * 1000,
+    });
+  }, []);
+
+  // Open item handler (OneDrive style or double-click preference)
+  const handleOpenItem = useCallback(
+    (item) => {
+      if (item.isFolder) {
+        navigate(`/drive/${item.id}`);
+      } else {
+        const folderPart = currentFolderId ? `/${currentFolderId}` : "";
+        navigate(`/drive${folderPart}?preview=${item.id}`);
+      }
+    },
+    [currentFolderId, navigate]
+  );
+
+  const handleToggleFavorite = useCallback((item) => {
+    favoritesStore.toggle(item);
+    queryClient.invalidateQueries({ queryKey: ["folder"] });
+  }, []);
+
+  useEffect(() => {
+    selectionStore.clear();
     setRenamingItemId(null);
     setShowInlineNewFolder(false);
-  }, [loadContents]);
+  }, [currentFolderId]);
 
   // Subscribe to UploadManager
   useEffect(() => {
@@ -190,6 +316,28 @@ export default function Drive() {
     return () => window.removeEventListener("paste", handlePaste);
   }, [currentFolderId]);
 
+  // Travel direction tracking (+1 = forward/deeper, -1 = back/higher)
+  const prevBreadcrumbLenRef = useRef(1);
+  const [travelDirection, setTravelDirection] = useState(1);
+  const animatedFoldersRef = useRef(new Set());
+
+  useEffect(() => {
+    const curLen = folderData?.breadcrumbs?.length || 1;
+    const prevLen = prevBreadcrumbLenRef.current;
+    if (curLen !== prevLen) {
+      setTravelDirection(curLen >= prevLen ? 1 : -1);
+      prevBreadcrumbLenRef.current = curLen;
+    }
+  }, [folderData?.breadcrumbs]);
+
+  const folderKey = currentFolderId || "root";
+  const shouldStagger = !animatedFoldersRef.current.has(folderKey);
+  useEffect(() => {
+    if (!animatedFoldersRef.current.has(folderKey) && folderData?.subfolders && folderData?.files) {
+      animatedFoldersRef.current.add(folderKey);
+    }
+  }, [folderKey, folderData?.subfolders, folderData?.files]);
+
   // Combine items & sorting (Folders always on top)
   const combinedItems = useMemo(() => {
     const folderItems = folderData.subfolders.map((f) => ({
@@ -201,6 +349,7 @@ export default function Drive() {
     }));
 
     const fileItems = folderData.files.map((file) => ({
+      ...file,
       id: file.id,
       name: file.name,
       isFolder: false,
@@ -209,6 +358,13 @@ export default function Drive() {
       sha256: file.sha256,
       created_at: file.created_at,
       folder_id: file.folder_id,
+      width: file.width,
+      height: file.height,
+      dominant_color: file.dominant_color,
+      blurhash: file.blurhash,
+      duration_seconds: file.duration_seconds,
+      taken_at: file.taken_at,
+      has_thumbnail: file.has_thumbnail,
       raw: file,
     }));
 
@@ -232,12 +388,36 @@ export default function Drive() {
     });
   }, [folderData, sortField, sortDirection]);
 
-  // Virtualizer for smooth 120fps scrolling
+  // Virtualizer for smooth 120fps scrolling in list mode
   const rowVirtualizer = useVirtualizer({
     count: combinedItems.length,
     getScrollElement: () => parentRef.current,
     estimateSize: () => (viewMode === "compact" ? 32 : 40),
-    overscan: 10,
+    overscan: 8,
+  });
+
+  // Multi-column grid virtualization for 60fps scrolling across 10,000+ items
+  const gridColumns = useMemo(() => {
+    if (containerWidth >= 1280) return 6;
+    if (containerWidth >= 1024) return 5;
+    if (containerWidth >= 768) return 4;
+    if (containerWidth >= 640) return 3;
+    return 2;
+  }, [containerWidth]);
+
+  const gridRows = useMemo(() => {
+    const rows = [];
+    for (let i = 0; i < combinedItems.length; i += gridColumns) {
+      rows.push(combinedItems.slice(i, i + gridColumns));
+    }
+    return rows;
+  }, [combinedItems, gridColumns]);
+
+  const gridRowVirtualizer = useVirtualizer({
+    count: gridRows.length,
+    getScrollElement: () => parentRef.current,
+    estimateSize: () => 180,
+    overscan: 6,
   });
 
   // Keyboard navigation & Shortcuts (F2 rename, Delete trash)
@@ -249,7 +429,7 @@ export default function Drive() {
 
       if (e.key === "F2") {
         e.preventDefault();
-        const selected = Array.from(selectedIds);
+        const selected = selectionStore.getSelectedIds();
         if (selected.length === 1) {
           const item = combinedItems.find((i) => i.id === selected[0]);
           if (item) {
@@ -258,15 +438,15 @@ export default function Drive() {
           }
         }
       } else if (e.key === "Delete" || e.key === "Backspace") {
-        if (selectedIds.size > 0) {
+        if (selectionStore.getCount() > 0) {
           e.preventDefault();
           handleDeleteSelected();
         }
       } else if ((e.ctrlKey || e.metaKey) && e.key === "a") {
         e.preventDefault();
-        setSelectedIds(new Set(combinedItems.map((i) => i.id)));
+        selectionStore.selectAll(combinedItems);
       } else if (e.key === "Escape") {
-        setSelectedIds(new Set());
+        selectionStore.clear();
         setRenamingItemId(null);
         setShowInlineNewFolder(false);
       }
@@ -274,55 +454,59 @@ export default function Drive() {
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [selectedIds, combinedItems]);
+  }, [combinedItems]);
 
   // Selection handlers
-  const handleItemClick = (e, item, index) => {
+  const handleItemClick = (e, item) => {
     if (renamingItemId === item.id) return;
 
-    if (e.shiftKey && lastSelectedIndexRef.current !== null) {
-      const start = Math.min(lastSelectedIndexRef.current, index);
-      const end = Math.max(lastSelectedIndexRef.current, index);
-      const nextSelected = new Set(selectedIds);
-      for (let i = start; i <= end; i++) {
-        nextSelected.add(combinedItems[i].id);
-      }
-      setSelectedIds(nextSelected);
+    if (e.shiftKey) {
+      selectionStore.selectRange(item.id, combinedItems);
     } else if (e.ctrlKey || e.metaKey) {
-      const next = new Set(selectedIds);
-      if (next.has(item.id)) next.delete(item.id);
-      else next.add(item.id);
-      setSelectedIds(next);
-      lastSelectedIndexRef.current = index;
+      selectionStore.toggle(item.id);
     } else {
-      setSelectedIds(new Set([item.id]));
-      lastSelectedIndexRef.current = index;
+      selectionStore.selectOnly(item.id);
     }
   };
 
   const handleSelectAll = () => {
-    if (selectedIds.size === combinedItems.length && combinedItems.length > 0) {
-      setSelectedIds(new Set());
+    if (selectionStore.getCount() === combinedItems.length && combinedItems.length > 0) {
+      selectionStore.clear();
     } else {
-      setSelectedIds(new Set(combinedItems.map((i) => i.id)));
+      selectionStore.selectAll(combinedItems);
     }
   };
 
   // Inline New Folder submit
   const handleInlineNewFolderSubmit = async (e) => {
     e.preventDefault();
-    if (!inlineNewFolderName.trim()) return;
+    const name = inlineNewFolderName.trim();
+    if (!name) return;
 
     try {
-      const created = await driveApi.createFolder(inlineNewFolderName.trim(), currentFolderId);
-      setFolderData((prev) => ({
-        ...prev,
-        subfolders: [created, ...prev.subfolders],
-      }));
+      const created = await driveApi.createFolder(name, currentFolderId);
+      queryClient.setQueryData(["folder", currentFolderId || "root"], (old) => {
+        if (!old) {
+          return {
+            folder: null,
+            breadcrumbs: [{ id: null, name: "Home" }],
+            subfolders: [created],
+            files: [],
+          };
+        }
+        const existing = old.subfolders || [];
+        if (existing.some((f) => f.id === created.id)) return old;
+        return {
+          ...old,
+          subfolders: [created, ...existing],
+        };
+      });
       setShowInlineNewFolder(false);
       setInlineNewFolderName("");
-    } catch {
-      // ignore
+      queryClient.invalidateQueries({ queryKey: ["folder"] });
+      window.dispatchEvent(new CustomEvent("tv:folders-changed"));
+    } catch (err) {
+      alert(err?.message || "Failed to create folder");
     }
   };
 
@@ -336,47 +520,41 @@ export default function Drive() {
     const newName = renameValue.trim();
     setRenamingItemId(null);
 
-    // Optimistic update
-    setFolderData((prev) => {
+    // Optimistic update via TanStack Query cache
+    queryClient.setQueryData(["folder", currentFolderId || "root"], (old) => {
+      if (!old) return old;
       if (item.isFolder) {
         return {
-          ...prev,
-          subfolders: prev.subfolders.map((f) => (f.id === item.id ? { ...f, name: newName } : f)),
-        };
-      } else {
-        return {
-          ...prev,
-          files: prev.files.map((file) => (file.id === item.id ? { ...file, name: newName } : file)),
+          ...old,
+          subfolders: (old.subfolders || []).map((f) =>
+            f.id === item.id ? { ...f, name: newName } : f
+          ),
         };
       }
+      return {
+        ...old,
+        files: (old.files || []).map((file) =>
+          file.id === item.id ? { ...file, name: newName } : file
+        ),
+      };
     });
 
     try {
       if (item.isFolder) {
         await driveApi.updateFolder(item.id, { name: newName });
+        window.dispatchEvent(new CustomEvent("tv:folders-changed"));
       } else {
         await driveApi.updateFile(item.id, { name: newName });
       }
+      queryClient.invalidateQueries({ queryKey: ["folder"] });
     } catch {
       loadContents();
     }
   };
 
   // Delete / Trash
-  const handleDeleteSelected = async () => {
-    const count = selectedIds.size;
-    if (count === 0) return;
-
-    const itemsToDelete = combinedItems.filter((i) => selectedIds.has(i.id));
-
-    // Optimistic removal
-    setFolderData((prev) => ({
-      ...prev,
-      subfolders: prev.subfolders.filter((f) => !selectedIds.has(f.id)),
-      files: prev.files.filter((file) => !selectedIds.has(file.id)),
-    }));
-    setSelectedIds(new Set());
-
+  const executeDelete = async (itemsToDelete, deleteFromTelegram = false) => {
+    const count = itemsToDelete.length;
     setUndoAction({
       id: Math.random().toString(),
       message: `${count} ${count === 1 ? "item" : "items"} moved to trash`,
@@ -386,33 +564,52 @@ export default function Drive() {
             i.isFolder ? driveApi.restoreFolder(i.id) : driveApi.restoreFile(i.id)
           )
         );
-        loadContents();
+        queryClient.invalidateQueries({ queryKey: ["folder"] });
       },
     });
 
     try {
       await Promise.all(
         itemsToDelete.map((i) =>
-          i.isFolder ? driveApi.deleteFolder(i.id) : driveApi.deleteFile(i.id)
+          i.isFolder ? driveApi.deleteFolder(i.id) : driveApi.deleteFile(i.id, deleteFromTelegram)
         )
       );
-    } catch {
-      loadContents();
+    } finally {
+      queryClient.invalidateQueries({ queryKey: ["folder"] });
+      if (itemsToDelete.some((i) => i.isFolder)) {
+        window.dispatchEvent(new CustomEvent("tv:folders-changed"));
+      }
     }
+  };
+
+  const handleDeleteSelected = async () => {
+    const ids = selectionStore.getSelectedIds();
+    const count = ids.length;
+    if (count === 0) return;
+
+    const itemsToDelete = combinedItems.filter((i) => ids.includes(i.id));
+    selectionStore.clear();
+
+    const hasImported = itemsToDelete.some((i) => i.source === "imported");
+    if (hasImported) {
+      setDeleteConfirmState({
+        isOpen: true,
+        items: itemsToDelete,
+        deleteFromTelegram: false,
+      });
+      return;
+    }
+
+    await executeDelete(itemsToDelete, false);
   };
 
   // Move items
   const handleMoveItems = async (targetFolderId) => {
-    const itemsToMove = combinedItems.filter((i) => selectedIds.has(i.id));
+    const ids = selectionStore.getSelectedIds();
+    const itemsToMove = combinedItems.filter((i) => ids.includes(i.id));
     if (itemsToMove.length === 0) return;
 
-    // Optimistic removal
-    setFolderData((prev) => ({
-      ...prev,
-      subfolders: prev.subfolders.filter((f) => !selectedIds.has(f.id)),
-      files: prev.files.filter((file) => !selectedIds.has(file.id)),
-    }));
-    setSelectedIds(new Set());
+    selectionStore.clear();
 
     try {
       await Promise.all(
@@ -422,9 +619,11 @@ export default function Drive() {
             : driveApi.updateFile(i.id, { folder_id: targetFolderId })
         )
       );
-      loadContents();
-    } catch {
-      loadContents();
+    } finally {
+      queryClient.invalidateQueries({ queryKey: ["folder"] });
+      if (itemsToDelete.some((i) => i.isFolder)) {
+        window.dispatchEvent(new CustomEvent("tv:folders-changed"));
+      }
     }
 
     setUndoAction({
@@ -438,8 +637,22 @@ export default function Drive() {
               : driveApi.updateFile(i.id, { folder_id: currentFolderId })
           )
         );
-        loadContents();
+        queryClient.invalidateQueries({ queryKey: ["folder"] });
       },
+    });
+  };
+
+  // Download selected files
+  const handleDownloadSelected = () => {
+    const ids = selectionStore.getSelectedIds();
+    const filesToDownload = combinedItems.filter((i) => ids.includes(i.id) && !i.isFolder);
+    filesToDownload.forEach((file) => {
+      const link = document.createElement("a");
+      link.href = getDownloadUrl(file.id);
+      link.download = file.name;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
     });
   };
 
@@ -461,8 +674,8 @@ export default function Drive() {
     e.stopPropagation();
     setContextMenuPos({ x: e.clientX, y: e.clientY });
     setContextMenuItem(item);
-    if (!selectedIds.has(item.id)) {
-      setSelectedIds(new Set([item.id]));
+    if (!selectionStore.isSelected(item.id)) {
+      selectionStore.selectOnly(item.id);
     }
   };
 
@@ -474,7 +687,10 @@ export default function Drive() {
     return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
   };
 
-  const selectedItems = combinedItems.filter((i) => selectedIds.has(i.id));
+  const selectedItems = useMemo(
+    () => combinedItems.filter((i) => selectedIds.includes(i.id)),
+    [combinedItems, selectedIds]
+  );
 
   return (
     <AppShell
@@ -494,7 +710,7 @@ export default function Drive() {
       onToggleUploadTray={() => setShowUploadTray(!showUploadTray)}
       onDropOnFolder={(targetId, droppedItem) => {
         if (droppedItem?.id) {
-          setSelectedIds(new Set([droppedItem.id]));
+          selectionStore.selectOnly(droppedItem.id);
           handleMoveItems(targetId);
         }
       }}
@@ -529,26 +745,26 @@ export default function Drive() {
 
         {/* Toolbar & Contextual Action Bar */}
         <div className="h-11 border-b border-rule px-4 sm:px-6 flex items-center justify-between gap-4 bg-sheet shrink-0">
-          {selectedIds.size > 0 ? (
+          {selectedCount > 0 ? (
             <div className="flex items-center justify-between w-full text-xs">
               <div className="flex items-center gap-3">
                 <button
                   type="button"
-                  onClick={() => setSelectedIds(new Set())}
+                  onClick={() => selectionStore.clear()}
                   className="p-1 text-slate hover:text-ink rounded"
                   title="Clear selection"
                 >
                   <X className="w-4 h-4" />
                 </button>
                 <span className="font-semibold text-ink tabular-nums">
-                  {selectedIds.size} selected
+                  {selectedCount} selected
                 </span>
               </div>
 
               <div className="flex items-center gap-2">
-                {selectedIds.size === 1 && !selectedItems[0]?.isFolder && (
+                {selectedCount === 1 && !selectedItems[0]?.isFolder && (
                   <a
-                    href={`/api/files/${selectedItems[0]?.id}/download`}
+                    href={getDownloadUrl(selectedItems[0]?.id)}
                     download
                     className="flex items-center gap-1 px-2.5 py-1.5 rounded hover:bg-fog text-slate hover:text-ink transition-colors"
                   >
@@ -597,8 +813,11 @@ export default function Drive() {
                   const href = b.id ? `/drive/${b.id}` : "/drive";
 
                   return (
-                    <div
+                    <m.div
                       key={b.id || "root"}
+                      initial={{ opacity: 0, x: -6 }}
+                      animate={{ opacity: 1, x: 0 }}
+                      transition={{ duration: 0.14, ease: motionEasings.enter }}
                       className="flex items-center gap-1 shrink-0"
                       onDragOver={(e) => {
                         e.preventDefault();
@@ -611,7 +830,7 @@ export default function Drive() {
                         try {
                           const data = JSON.parse(e.dataTransfer.getData("application/json"));
                           if (data && data.id) {
-                            setSelectedIds(new Set([data.id]));
+                            selectionStore.selectOnly(data.id);
                             handleMoveItems(b.id);
                           }
                         } catch {
@@ -630,43 +849,64 @@ export default function Drive() {
                       >
                         {b.name}
                       </Link>
-                    </div>
+                    </m.div>
                   );
                 })}
               </nav>
 
               {/* View Switches & Details Toggle */}
               <div className="flex items-center gap-2 shrink-0">
-                <div className="flex items-center border border-rule rounded-input p-0.5 bg-fog">
+                <div className="flex items-center border border-rule rounded-input p-0.5 bg-fog relative">
                   <button
                     type="button"
                     onClick={() => changeViewMode("list")}
-                    className={`p-1 rounded transition-colors ${
-                      viewMode === "list" ? "bg-sheet text-ink shadow-xs" : "text-slate hover:text-ink"
+                    className={`relative p-1 rounded transition-colors ${
+                      viewMode === "list" ? "text-ink font-medium" : "text-slate hover:text-ink"
                     }`}
                     title="Dense list view"
                   >
-                    <LayoutList className="w-3.5 h-3.5" />
+                    {viewMode === "list" && (
+                      <m.div
+                        layoutId="drive-view-pill"
+                        className="absolute inset-0 bg-sheet rounded shadow-xs"
+                        transition={motionSpring}
+                      />
+                    )}
+                    <LayoutList className="w-3.5 h-3.5 relative z-10" />
                   </button>
                   <button
                     type="button"
                     onClick={() => changeViewMode("grid")}
-                    className={`p-1 rounded transition-colors ${
-                      viewMode === "grid" ? "bg-sheet text-ink shadow-xs" : "text-slate hover:text-ink"
+                    className={`relative p-1 rounded transition-colors ${
+                      viewMode === "grid" ? "text-ink font-medium" : "text-slate hover:text-ink"
                     }`}
                     title="Grid view"
                   >
-                    <LayoutGrid className="w-3.5 h-3.5" />
+                    {viewMode === "grid" && (
+                      <m.div
+                        layoutId="drive-view-pill"
+                        className="absolute inset-0 bg-sheet rounded shadow-xs"
+                        transition={motionSpring}
+                      />
+                    )}
+                    <LayoutGrid className="w-3.5 h-3.5 relative z-10" />
                   </button>
                   <button
                     type="button"
                     onClick={() => changeViewMode("compact")}
-                    className={`p-1 rounded transition-colors ${
-                      viewMode === "compact" ? "bg-sheet text-ink shadow-xs" : "text-slate hover:text-ink"
+                    className={`relative p-1 rounded transition-colors ${
+                      viewMode === "compact" ? "text-ink font-medium" : "text-slate hover:text-ink"
                     }`}
                     title="Compact list view"
                   >
-                    <Rows className="w-3.5 h-3.5" />
+                    {viewMode === "compact" && (
+                      <m.div
+                        layoutId="drive-view-pill"
+                        className="absolute inset-0 bg-sheet rounded shadow-xs"
+                        transition={motionSpring}
+                      />
+                    )}
+                    <Rows className="w-3.5 h-3.5 relative z-10" />
                   </button>
                 </div>
 
@@ -687,13 +927,19 @@ export default function Drive() {
 
         {/* Content Workspace */}
         <div className="flex-1 flex overflow-hidden">
-          <div ref={parentRef} className="flex-1 overflow-y-auto flex flex-col">
+          <AnimatePresence mode="wait" initial={false}>
+            <m.div
+              key={currentFolderId || "root"}
+              {...getFolderTravelTransition(travelDirection)}
+              className="flex-1 flex flex-col overflow-hidden"
+            >
+              <div ref={parentRef} className="flex-1 overflow-y-auto flex flex-col scroll-momentum">
             {/* Table Header */}
             {viewMode !== "grid" && (
               <div className="grid grid-cols-12 px-4 sm:px-6 py-2 border-b border-rule text-xs font-medium text-slate select-none bg-fog/30 sticky top-0 z-10">
                 <div className="col-span-6 sm:col-span-7 flex items-center gap-3">
                   <button type="button" onClick={handleSelectAll} className="p-0.5 text-slate hover:text-ink">
-                    {selectedIds.size === combinedItems.length && combinedItems.length > 0 ? (
+                    {selectedCount === combinedItems.length && combinedItems.length > 0 ? (
                       <CheckSquare className="w-3.5 h-3.5 text-ink" />
                     ) : (
                       <Square className="w-3.5 h-3.5" />
@@ -743,45 +989,56 @@ export default function Drive() {
             )}
 
             {/* Inline New Folder Row at top */}
-            {showInlineNewFolder && (
-              <form
-                onSubmit={handleInlineNewFolderSubmit}
-                className="grid grid-cols-12 px-4 sm:px-6 h-10 items-center bg-fog/60 border-b border-rule text-xs"
-              >
-                <div className="col-span-12 flex items-center gap-2">
-                  <FolderIcon className="w-4 h-4 text-slate shrink-0" />
-                  <input
-                    type="text"
-                    autoFocus
-                    placeholder="New folder name"
-                    value={inlineNewFolderName}
-                    onChange={(e) => setInlineNewFolderName(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Escape") setShowInlineNewFolder(false);
-                    }}
-                    className="h-7 px-2 bg-sheet border border-ink rounded-input text-xs text-ink focus:outline-none max-w-xs"
-                  />
-                  <button type="submit" className="h-7 px-2.5 bg-ink text-sheet rounded-btn text-xs font-medium">
-                    Save
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setShowInlineNewFolder(false)}
-                    className="h-7 px-2 text-slate hover:text-ink text-xs"
-                  >
-                    Cancel
-                  </button>
-                </div>
-              </form>
-            )}
+            <AnimatePresence>
+              {showInlineNewFolder && (
+                <m.form
+                  key="inline-new-folder"
+                  initial={{ height: 0, opacity: 0 }}
+                  animate={{ height: "auto", opacity: 1 }}
+                  exit={{ height: 0, opacity: 0 }}
+                  transition={{ duration: 0.18, ease: motionEasings.standard }}
+                  onSubmit={handleInlineNewFolderSubmit}
+                  className="overflow-hidden grid grid-cols-12 px-4 sm:px-6 h-10 items-center bg-fog/60 border-b border-rule text-xs"
+                >
+                  <div className="col-span-12 flex items-center gap-2">
+                    <FolderIcon className="w-4 h-4 text-slate shrink-0" />
+                    <input
+                      type="text"
+                      autoFocus
+                      placeholder="New folder name"
+                      value={inlineNewFolderName}
+                      onChange={(e) => setInlineNewFolderName(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Escape") setShowInlineNewFolder(false);
+                      }}
+                      className="h-7 px-2 bg-sheet border border-ink rounded-input text-xs text-ink focus:outline-none max-w-xs"
+                    />
+                    <button type="submit" className="h-7 px-2.5 bg-ink text-sheet rounded-btn text-xs font-medium btn-press">
+                      Save
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowInlineNewFolder(false)}
+                      className="h-7 px-2 text-slate hover:text-ink text-xs btn-press"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </m.form>
+              )}
+            </AnimatePresence>
 
-            {/* Loading Skeleton */}
-            {isLoading ? (
-              <div className="p-4 space-y-2">
-                {[1, 2, 3, 4, 5, 6].map((n) => (
-                  <div key={n} className="h-10 bg-fog/40 rounded animate-pulse" />
-                ))}
-              </div>
+            {/* Selection Bar for Selection Mode */}
+            <SelectionBar
+              allItems={combinedItems}
+              onDownload={handleDownloadSelected}
+              onMove={() => setIsMoveDialogOpen(true)}
+              onDelete={handleDeleteSelected}
+            />
+
+            {/* Loading Skeleton when first loading unvisited folder */}
+            {isLoading && combinedItems.length === 0 ? (
+              <SkeletonRows isCompact={viewMode === "compact"} />
             ) : errorMessage ? (
               <div className="flex-1 flex flex-col items-center justify-center p-8 text-center text-xs text-fault space-y-3">
                 <AlertCircle className="w-8 h-8" />
@@ -820,9 +1077,32 @@ export default function Drive() {
                     Upload files
                   </button>
                 </div>
+
+                {/* Import Channel Callout */}
+                <div className="mt-6 max-w-sm w-full p-4 rounded-xl border border-rule bg-fog/40 text-left flex items-start gap-3">
+                  <div className="w-8 h-8 rounded-lg bg-fog border border-rule flex items-center justify-center text-ink shrink-0 mt-0.5">
+                    <DownloadCloud className="w-4 h-4" />
+                  </div>
+                  <div className="flex-1">
+                    <p className="font-semibold text-ink text-xs">
+                      Your Telegram channel already has files?
+                    </p>
+                    <p className="text-[11px] text-slate mt-0.5 leading-relaxed">
+                      Index existing photos, videos, and documents directly into TeleVault without re-uploading.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => setShowImportWizard(true)}
+                      className="mt-3 px-3 py-1.5 rounded-lg bg-ink text-sheet font-medium text-[11px] hover:opacity-90 transition-opacity inline-flex items-center gap-1.5 shadow-sm"
+                    >
+                      <span>Import channel content</span>
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
               </div>
             ) : viewMode === "list" || viewMode === "compact" ? (
-              /* Virtualized List View */
+              /* Virtualized List View with Tuned Overscan */
               <div
                 style={{
                   height: `${rowVirtualizer.getTotalSize()}px`,
@@ -832,14 +1112,16 @@ export default function Drive() {
               >
                 {rowVirtualizer.getVirtualItems().map((virtualRow) => {
                   const item = combinedItems[virtualRow.index];
-                  const isSelected = selectedIds.has(item.id);
                   const isRenaming = renamingItemId === item.id;
                   const isDragTarget = dragOverItemId === item.id;
-                  const rowHeight = viewMode === "compact" ? 32 : 40;
+                  const rowHeightClass = viewMode === "compact" ? "h-8" : "h-10";
 
                   return (
-                    <div
+                    <ItemRow
                       key={item.id}
+                      item={item}
+                      index={virtualRow.index}
+                      allItems={combinedItems}
                       style={{
                         position: "absolute",
                         top: 0,
@@ -848,164 +1130,74 @@ export default function Drive() {
                         height: `${virtualRow.size}px`,
                         transform: `translateY(${virtualRow.start}px)`,
                       }}
-                      draggable
-                      onDragStart={(e) => {
-                        e.dataTransfer.setData("application/json", JSON.stringify(item));
-                      }}
-                      onDragOver={(e) => {
-                        if (item.isFolder) {
-                          e.preventDefault();
-                          setDragOverItemId(item.id);
-                        }
-                      }}
-                      onDragLeave={() => {
-                        if (item.isFolder) setDragOverItemId(null);
-                      }}
-                      onDrop={(e) => {
-                        if (item.isFolder) {
-                          e.preventDefault();
-                          setDragOverItemId(null);
-                          try {
-                            const data = JSON.parse(e.dataTransfer.getData("application/json"));
-                            if (data && data.id && data.id !== item.id) {
-                              setSelectedIds(new Set([data.id]));
-                              handleMoveItems(item.id);
-                            }
-                          } catch {
-                            // ignore
-                          }
-                        }
-                      }}
-                      onClick={(e) => handleItemClick(e, item, virtualRow.index)}
-                      onDoubleClick={() => {
-                        if (item.isFolder) {
-                          navigate(`/drive/${item.id}`);
-                        } else {
-                          navigate(`/drive${currentFolderId ? `/${currentFolderId}` : ""}?preview=${item.id}`);
-                        }
-                      }}
-                      onContextMenu={(e) => handleContextMenu(e, item)}
-                      className={`grid grid-cols-12 px-4 sm:px-6 items-center border-b border-rule text-xs cursor-pointer select-none transition-colors ${
-                        isSelected
-                          ? "bg-fog/80 text-ink font-medium"
-                          : "hover:bg-fog/40 text-ink"
-                      } ${isDragTarget ? "border-2 border-marigold bg-marigold/10" : ""}`}
-                    >
-                      {/* Name Column */}
-                      <div className="col-span-6 sm:col-span-7 flex items-center gap-3 min-w-0 pr-2">
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            const next = new Set(selectedIds);
-                            if (next.has(item.id)) next.delete(item.id);
-                            else next.add(item.id);
-                            setSelectedIds(next);
-                          }}
-                          className="p-0.5 text-slate hover:text-ink shrink-0"
-                        >
-                          {isSelected ? (
-                            <CheckSquare className="w-3.5 h-3.5 text-ink" />
-                          ) : (
-                            <Square className="w-3.5 h-3.5" />
-                          )}
-                        </button>
-
-                        {item.isFolder ? (
-                          <FolderIcon className="w-4 h-4 text-slate shrink-0" />
-                        ) : (
-                          <FileText className="w-4 h-4 text-slate shrink-0" />
-                        )}
-
-                        {isRenaming ? (
-                          <input
-                            type="text"
-                            autoFocus
-                            value={renameValue}
-                            onChange={(e) => setRenameValue(e.target.value)}
-                            onBlur={() => handleInlineRenameSubmit(item)}
-                            onKeyDown={(e) => {
-                              if (e.key === "Enter") handleInlineRenameSubmit(item);
-                              if (e.key === "Escape") setRenamingItemId(null);
-                            }}
-                            className="h-6 px-1.5 bg-sheet border border-ink rounded-input text-xs text-ink focus:outline-none w-full max-w-sm"
-                          />
-                        ) : (
-                          <span className="truncate">{item.name}</span>
-                        )}
-                      </div>
-
-                      {/* Modified Column */}
-                      <div className="col-span-3 sm:col-span-3 text-slate tabular-nums truncate">
-                        {new Date(item.created_at).toLocaleDateString(undefined, {
-                          month: "short",
-                          day: "numeric",
-                          year: "numeric",
-                        })}
-                      </div>
-
-                      {/* Size Column */}
-                      <div className="col-span-3 sm:col-span-2 text-right text-slate tabular-nums pr-1">
-                        {item.isFolder ? "—" : formatSize(item.size)}
-                      </div>
-                    </div>
+                      isDragTarget={isDragTarget}
+                      isRenaming={isRenaming}
+                      renameValue={renameValue}
+                      onRenameChange={setRenameValue}
+                      onRenameSubmit={handleInlineRenameSubmit}
+                      onRenameCancel={() => setRenamingItemId(null)}
+                      onOpen={handleOpenItem}
+                      onContextMenu={handleContextMenu}
+                      onPrefetch={prefetchFolder}
+                      isFavorite={favoritesStore.isFavorite(item.id)}
+                      onToggleFavorite={handleToggleFavorite}
+                      rowHeightClass={rowHeightClass}
+                      shouldStagger={shouldStagger}
+                    />
                   );
                 })}
               </div>
             ) : (
-              /* Grid View */
-              <div className="p-4 sm:p-6 grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
-                {combinedItems.map((item, idx) => {
-                  const isSelected = selectedIds.has(item.id);
+              /* Virtualized Multi-Column Grid View */
+              <div
+                style={{
+                  height: `${gridRowVirtualizer.getTotalSize()}px`,
+                  width: "100%",
+                  position: "relative",
+                  padding: "16px",
+                }}
+              >
+                {gridRowVirtualizer.getVirtualItems().map((virtualRow) => {
+                  const rowItems = gridRows[virtualRow.index];
+                  const startIndex = virtualRow.index * gridColumns;
 
                   return (
                     <div
-                      key={item.id}
-                      onClick={(e) => handleItemClick(e, item, idx)}
-                      onDoubleClick={() => {
-                        if (item.isFolder) {
-                          navigate(`/drive/${item.id}`);
-                        } else {
-                          navigate(`/drive${currentFolderId ? `/${currentFolderId}` : ""}?preview=${item.id}`);
-                        }
+                      key={virtualRow.index}
+                      style={{
+                        position: "absolute",
+                        top: 0,
+                        left: 16,
+                        right: 16,
+                        height: `${virtualRow.size}px`,
+                        transform: `translateY(${virtualRow.start}px)`,
+                        display: "grid",
+                        gridTemplateColumns: `repeat(${gridColumns}, minmax(0, 1fr))`,
+                        gap: "12px",
                       }}
-                      onContextMenu={(e) => handleContextMenu(e, item)}
-                      className={`p-3 rounded-panel border transition-all cursor-pointer flex flex-col justify-between aspect-[4/3] select-none ${
-                        isSelected
-                          ? "border-ink bg-fog shadow-xs"
-                          : "border-rule bg-sheet hover:border-slate/40 hover:bg-fog/20"
-                      }`}
                     >
-                      <div className="flex items-start justify-between">
-                        {item.isFolder ? (
-                          <FolderIcon className="w-8 h-8 text-slate stroke-1" />
-                        ) : (
-                          <FileText className="w-8 h-8 text-slate stroke-1" />
-                        )}
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleContextMenu(e, item);
-                          }}
-                          className="p-1 hover:bg-fog rounded text-slate"
-                        >
-                          <MoreVertical className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-
-                      <div>
-                        <p className="text-xs font-medium text-ink truncate">{item.name}</p>
-                        <p className="text-[11px] text-slate tabular-nums mt-0.5">
-                          {item.isFolder ? "Folder" : formatSize(item.size)}
-                        </p>
-                      </div>
+                      {rowItems.map((item, colIdx) => (
+                        <ItemGridTile
+                          key={item.id}
+                          item={item}
+                          index={startIndex + colIdx}
+                          allItems={combinedItems}
+                          onOpen={handleOpenItem}
+                          onContextMenu={handleContextMenu}
+                          onPrefetch={prefetchFolder}
+                          isFavorite={favoritesStore.isFavorite(item.id)}
+                          onToggleFavorite={handleToggleFavorite}
+                          shouldStagger={false}
+                        />
+                      ))}
                     </div>
                   );
                 })}
               </div>
             )}
           </div>
+        </m.div>
+      </AnimatePresence>
 
           {/* Right Details Slide-Over */}
           {showDetails && (
@@ -1057,53 +1249,57 @@ export default function Drive() {
       />
 
       {/* Context Menu */}
-      <ContextMenu
-        position={contextMenuPos}
-        onClose={() => setContextMenuPos(null)}
-        isFolder={contextMenuItem?.isFolder}
-        isFavorite={contextMenuItem ? favoritesStore.isFavorite(contextMenuItem.id) : false}
-        onOpen={() => {
-          if (contextMenuItem?.isFolder) {
-            navigate(`/drive/${contextMenuItem.id}`);
-          } else if (contextMenuItem) {
-            navigate(`/drive${currentFolderId ? `/${currentFolderId}` : ""}?preview=${contextMenuItem.id}`);
-          }
-        }}
-        onPreview={() => {
-          if (contextMenuItem && !contextMenuItem.isFolder) {
-            navigate(`/drive${currentFolderId ? `/${currentFolderId}` : ""}?preview=${contextMenuItem.id}`);
-          }
-        }}
-        onDownload={() => {
-          if (contextMenuItem && !contextMenuItem.isFolder) {
-            window.location.href = `/api/files/${contextMenuItem.id}/download`;
-          }
-        }}
-        onFavorite={() => {
-          if (contextMenuItem) {
-            favoritesStore.toggle(contextMenuItem);
-          }
-        }}
-        onShare={() => {
-          if (contextMenuItem) {
-            setShareItem(contextMenuItem);
-          }
-        }}
-        onRename={() => {
-          if (contextMenuItem) {
-            setRenamingItemId(contextMenuItem.id);
-            setRenameValue(contextMenuItem.name);
-          }
-        }}
-        onMove={() => setIsMoveDialogOpen(true)}
-        onDetails={() => {
-          if (contextMenuItem) {
-            setDetailItem(contextMenuItem);
-            setShowDetails(true);
-          }
-        }}
-        onDelete={handleDeleteSelected}
-      />
+      <AnimatePresence>
+        {contextMenuPos && (
+          <ContextMenu
+            position={contextMenuPos}
+            onClose={() => setContextMenuPos(null)}
+            isFolder={contextMenuItem?.isFolder}
+            isFavorite={contextMenuItem ? favoritesStore.isFavorite(contextMenuItem.id) : false}
+            onOpen={() => {
+              if (contextMenuItem?.isFolder) {
+                navigate(`/drive/${contextMenuItem.id}`);
+              } else if (contextMenuItem) {
+                navigate(`/drive${currentFolderId ? `/${currentFolderId}` : ""}?preview=${contextMenuItem.id}`);
+              }
+            }}
+            onPreview={() => {
+              if (contextMenuItem && !contextMenuItem.isFolder) {
+                navigate(`/drive${currentFolderId ? `/${currentFolderId}` : ""}?preview=${contextMenuItem.id}`);
+              }
+            }}
+            onDownload={() => {
+              if (contextMenuItem && !contextMenuItem.isFolder) {
+                window.location.href = getDownloadUrl(contextMenuItem.id);
+              }
+            }}
+            onFavorite={() => {
+              if (contextMenuItem) {
+                favoritesStore.toggle(contextMenuItem);
+              }
+            }}
+            onShare={() => {
+              if (contextMenuItem) {
+                setShareItem(contextMenuItem);
+              }
+            }}
+            onRename={() => {
+              if (contextMenuItem) {
+                setRenamingItemId(contextMenuItem.id);
+                setRenameValue(contextMenuItem.name);
+              }
+            }}
+            onMove={() => setIsMoveDialogOpen(true)}
+            onDetails={() => {
+              if (contextMenuItem) {
+                setDetailItem(contextMenuItem);
+                setShowDetails(true);
+              }
+            }}
+            onDelete={handleDeleteSelected}
+          />
+        )}
+      </AnimatePresence>
 
       {/* Move To Dialog */}
       <MoveDialog
@@ -1111,7 +1307,7 @@ export default function Drive() {
         onClose={() => setIsMoveDialogOpen(false)}
         onMove={handleMoveItems}
         currentFolderId={currentFolderId}
-        itemsToMoveCount={selectedIds.size}
+        itemsToMoveCount={selectionStore.getCount()}
       />
 
       {/* Upload Tray */}
@@ -1120,12 +1316,16 @@ export default function Drive() {
         onClearDone={() => uploadManager.clearDone()}
       />
 
-      {/* Preview Overlay */}
-      <PreviewOverlay
-        items={folderData.files}
-        onItemDeleted={loadContents}
-        onItemUpdated={loadContents}
-      />
+      {/* Preview Overlay (Loaded on-demand via Suspense when ?preview= is active) */}
+      {searchParams.get("preview") && (
+        <Suspense fallback={null}>
+          <PreviewOverlay
+            items={folderData.files}
+            onItemDeleted={() => queryClient.invalidateQueries({ queryKey: ["folder"] })}
+            onItemUpdated={() => queryClient.invalidateQueries({ queryKey: ["folder"] })}
+          />
+        </Suspense>
+      )}
 
       {/* Share Dialog */}
       <ShareDialog
@@ -1137,6 +1337,36 @@ export default function Drive() {
 
       {/* Undo Toast */}
       <UndoToast action={undoAction} onDismiss={() => setUndoAction(null)} />
+
+      {/* Import Telegram Channel Content Wizard */}
+      <ImportWizard
+        isOpen={showImportWizard}
+        onClose={() => setShowImportWizard(false)}
+        onImportComplete={loadContents}
+      />
+
+      {/* Delete Confirmation Dialog for Imported Items */}
+      <ConfirmDialog
+        isOpen={deleteConfirmState.isOpen}
+        title="Delete imported items?"
+        description={`You are moving ${deleteConfirmState.items.length} ${
+          deleteConfirmState.items.length === 1 ? "item" : "items"
+        } to trash.`}
+        confirmLabel="Move to Trash"
+        isDestructive={true}
+        checkboxLabel="Also delete original message from Telegram channel"
+        checkboxChecked={deleteConfirmState.deleteFromTelegram}
+        onCheckboxChange={(checked) =>
+          setDeleteConfirmState((prev) => ({ ...prev, deleteFromTelegram: checked }))
+        }
+        onConfirm={() => {
+          const items = deleteConfirmState.items;
+          const delTg = deleteConfirmState.deleteFromTelegram;
+          setDeleteConfirmState({ isOpen: false, items: [], deleteFromTelegram: false });
+          executeDelete(items, delTg);
+        }}
+        onCancel={() => setDeleteConfirmState({ isOpen: false, items: [], deleteFromTelegram: false })}
+      />
     </AppShell>
   );
 }

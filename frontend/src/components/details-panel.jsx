@@ -53,7 +53,34 @@ export function DetailsPanel({ item, onClose, folderPathName = "Home" }) {
           <span className="text-[10px] text-slate uppercase tracking-wider">
             {isFolder ? "Folder" : file?.mime_type || "File"}
           </span>
+
+          {/* Badges for imported / compressed / missing */}
+          <div className="flex flex-wrap items-center justify-center gap-1.5 mt-2">
+            {file?.source === "imported" && (
+              <span className="px-2 py-0.5 text-[10px] font-medium rounded-full bg-fog border border-rule text-ink">
+                Imported
+              </span>
+            )}
+            {file?.is_compressed_photo && (
+              <span className="px-2 py-0.5 text-[10px] font-medium rounded-full bg-amber-500/10 border border-amber-500/30 text-amber-700 dark:text-amber-400">
+                Compressed by Telegram
+              </span>
+            )}
+            {file?.is_missing && (
+              <span className="px-2 py-0.5 text-[10px] font-medium rounded-full bg-fault/10 border border-fault/30 text-fault">
+                Missing in Telegram
+              </span>
+            )}
+          </div>
         </div>
+
+        {/* Warning if missing in Telegram */}
+        {file?.is_missing && (
+          <div className="p-2.5 rounded bg-fault/10 border border-fault/20 text-fault text-xs">
+            <span className="font-semibold block mb-0.5">File missing in Telegram</span>
+            The underlying Telegram message has been deleted or is inaccessible.
+          </div>
+        )}
 
         {/* Info properties list */}
         <div className="space-y-3.5 text-xs">
@@ -84,6 +111,15 @@ export function DetailsPanel({ item, onClose, folderPathName = "Home" }) {
               })}
             </p>
           </div>
+
+          {file?.description && (
+            <div>
+              <span className="text-slate block text-[11px] mb-0.5">Caption</span>
+              <p className="text-ink text-xs bg-fog p-2 rounded border border-rule break-words whitespace-pre-wrap">
+                {file.description}
+              </p>
+            </div>
+          )}
 
           {isFile && file?.sha256 && (
             <div>

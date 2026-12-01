@@ -3,21 +3,47 @@ from typing import List, Optional
 from pydantic import BaseModel
 
 
-class FileResponse(BaseModel):
+class FileListItem(BaseModel):
     id: str
     name: str
     size: int
     mime_type: str
-    sha256: str
     folder_id: Optional[str] = None
-    tg_message_id: int
-    tg_channel_id: int
-    is_encrypted: bool
-    thumbnail_path: Optional[str] = None
+    is_encrypted: bool = False
+    width: Optional[int] = None
+    height: Optional[int] = None
+    aspect_ratio: Optional[float] = None
+    dominant_color: Optional[str] = None
+    blurhash: Optional[str] = None
+    tiny_data_uri: Optional[str] = None
+    duration_seconds: Optional[float] = None
+    has_thumbnail: bool = False
+    thumbnail_status: str = "pending"
     taken_at: Optional[datetime] = None
+    source: str = "upload"
+    is_compressed_photo: bool = False
+    grouped_id: Optional[int] = None
+    description: Optional[str] = None
+    duplicate_of: Optional[str] = None
+    is_missing: bool = False
+    is_lost: bool = False
+    is_favorite: bool = False
+    last_check_result: Optional[str] = None
+    last_verified_at: Optional[datetime] = None
+    consecutive_failures: int = 0
     created_at: datetime
     updated_at: Optional[datetime] = None
     deleted_at: Optional[datetime] = None
+
+    class Config:
+        from_attributes = True
+
+
+class FileResponse(FileListItem):
+    sha256: Optional[str] = None
+    tg_message_id: Optional[int] = None
+    tg_channel_id: Optional[int] = None
+    thumbnail_path: Optional[str] = None
 
     class Config:
         from_attributes = True
@@ -29,8 +55,10 @@ class FileUpdate(BaseModel):
 
 
 class FileListResponse(BaseModel):
-    files: List[FileResponse]
+    files: List[FileListItem]
     total: int
+    next_cursor: Optional[str] = None
+    has_more: bool = False
 
 
 # Resolve forward ref in FolderDetailResponse

@@ -1,5 +1,6 @@
 import React, { useEffect, useRef } from "react";
 import { Folder, Download, Edit2, FolderInput, Trash2, Info, Eye, Star, Share2 } from "lucide-react";
+import { m, motionEasings } from "../lib/motion";
 
 export function ContextMenu({
   position,
@@ -48,10 +49,18 @@ export function ContextMenu({
   };
 
   return (
-    <div
+    <m.div
       ref={menuRef}
-      style={style}
-      className="fixed z-50 w-48 bg-sheet border border-rule rounded-panel shadow-xl py-1 text-xs text-ink animate-in fade-in zoom-in-95 duration-100"
+      style={{ ...style, transformOrigin: "top left" }}
+      initial={{ opacity: 0, scale: 0.96 }}
+      animate={{ opacity: 1, scale: 1 }}
+      exit={{ opacity: 0, scale: 0.96 }}
+      transition={{
+        duration: 0.12,
+        exit: { duration: 0.08 },
+        ease: motionEasings.enter,
+      }}
+      className="fixed z-50 w-48 bg-sheet border border-rule rounded-panel shadow-xl py-1 text-xs text-ink"
     >
       {isFolder ? (
         <button
@@ -168,7 +177,7 @@ export function ContextMenu({
         <Trash2 className="w-3.5 h-3.5 text-fault" />
         <span>Delete</span>
       </button>
-    </div>
+    </m.div>
   );
 }
 

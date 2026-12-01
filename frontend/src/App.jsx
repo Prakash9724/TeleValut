@@ -1,7 +1,11 @@
 import React, { Suspense, lazy } from "react";
 import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { LazyMotion, domAnimation } from "./lib/motion";
+import { queryClient } from "./lib/query-client";
 import { AuthProvider, useAuth } from "./lib/auth-context";
 import { ErrorBoundary } from "./components/error-boundary";
+import { PerfOverlay } from "./components/perf-overlay";
 
 // Route-level lazy loading for performance and code-splitting
 const Login = lazy(() => import("./pages/Login"));
@@ -15,6 +19,7 @@ const Trash = lazy(() => import("./pages/Trash"));
 const Shared = lazy(() => import("./pages/Shared"));
 const PublicShare = lazy(() => import("./pages/PublicShare"));
 const Settings = lazy(() => import("./pages/Settings"));
+const LockedDrive = lazy(() => import("./pages/LockedDrive"));
 const NotFound = lazy(() => import("./pages/NotFound"));
 
 function PageSkeleton() {
@@ -48,10 +53,12 @@ function ProtectedRoute({ children }) {
 export default function App() {
   return (
     <ErrorBoundary>
-      <AuthProvider>
-        <BrowserRouter>
-          <Suspense fallback={<PageSkeleton />}>
-            <Routes>
+      <QueryClientProvider client={queryClient}>
+        <AuthProvider>
+          <LazyMotion features={domAnimation} strict>
+            <BrowserRouter>
+              <Suspense fallback={<PageSkeleton />}>
+                <Routes>
               <Route path="/login" element={<Login />} />
               <Route
                 path="/drive"
@@ -141,6 +148,22 @@ export default function App() {
                   </ProtectedRoute>
                 }
               />
+              <Route
+                path="/locked"
+                element={
+                  <ProtectedRoute>
+                    <LockedDrive />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/locked/:folderId"
+                element={
+                  <ProtectedRoute>
+                    <LockedDrive />
+                  </ProtectedRoute>
+                }
+              />
 
               {/* Public Share Route (No login required) */}
               <Route path="/s/:token" element={<PublicShare />} />
@@ -151,8 +174,11 @@ export default function App() {
               <Route path="*" element={<NotFound />} />
             </Routes>
           </Suspense>
+          <PerfOverlay />
         </BrowserRouter>
-      </AuthProvider>
-    </ErrorBoundary>
+      </LazyMotion>
+    </AuthProvider>
+    </QueryClientProvider>
+  </ErrorBoundary>
   );
 }

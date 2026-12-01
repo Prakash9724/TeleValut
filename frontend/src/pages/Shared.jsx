@@ -13,7 +13,8 @@ import {
   Folder,
 } from "lucide-react";
 import { AppShell } from "../components/app-shell";
-import { shareStore } from "../lib/features";
+import { FEATURES, shareStore } from "../lib/features";
+import { shareApi } from "../lib/api";
 import { FileTypeIcon } from "../features/media/FileTypeIcon";
 import { UndoToast } from "../components/undo-toast";
 
@@ -38,12 +39,19 @@ function formatDate(dateStr) {
 }
 
 export default function Shared() {
-  const [shares, setShares] = useState(shareStore.getAll);
+  const [shares, setShares] = useState(() => (FEATURES.ENABLE_BACKEND_SHARE ? [] : shareStore.getAll()));
   const [selectedIds, setSelectedIds] = useState(new Set());
   const [copiedId, setCopiedId] = useState(null);
   const [toastMessage, setToastMessage] = useState(null);
 
   useEffect(() => {
+    if (FEATURES.ENABLE_BACKEND_SHARE) {
+      shareApi
+        .list()
+        .then((res) => setShares(res.links || []))
+        .catch(() => setShares([]));
+      return undefined;
+    }
     return shareStore.subscribe((updated) => setShares([...updated]));
   }, []);
 
@@ -55,14 +63,36 @@ export default function Shared() {
     setTimeout(() => setCopiedId(null), 2000);
   };
 
-  const handleRevokeSingle = (shareId) => {
+  const handleRevokeSingle = async (shareId) => {
+    if (FEATURES.ENABLE_BACKEND_SHARE) {
+      try {
+        await shareApi.revoke(shareId);
+        setShares((prev) => prev.filter((s) => s.id !== shareId));
+        setToastMessage("Link revoked");
+      } catch (err) {
+        setToastMessage(err.message || "Failed to revoke link");
+      }
+      return;
+    }
     shareStore.revoke(shareId);
     setToastMessage("Link revoked");
   };
 
-  const handleBulkRevoke = () => {
+  const handleBulkRevoke = async () => {
     const ids = Array.from(selectedIds);
     if (ids.length === 0) return;
+    if (FEATURES.ENABLE_BACKEND_SHARE) {
+      try {
+        await Promise.all(ids.map((id) => shareApi.revoke(id)));
+        const idSet = new Set(ids);
+        setShares((prev) => prev.filter((s) => !idSet.has(s.id)));
+        setSelectedIds(new Set());
+        setToastMessage(`${ids.length} link${ids.length > 1 ? "s" : ""} revoked`);
+      } catch (err) {
+        setToastMessage(err.message || "Failed to revoke links");
+      }
+      return;
+    }
     shareStore.bulkRevoke(ids);
     setSelectedIds(new Set());
     setToastMessage(`${ids.length} link${ids.length > 1 ? "s" : ""} revoked`);

@@ -18,6 +18,7 @@ import { ItemTable } from "../components/item-view/ItemTable";
 import { ItemGrid } from "../components/item-view/ItemGrid";
 import { PreviewOverlay } from "../features/preview/PreviewOverlay";
 import { UndoToast } from "../components/undo-toast";
+import { StepUpModal } from "../components/StepUpModal";
 
 function formatFileSize(bytes) {
   if (!bytes) return "0 B";
@@ -39,6 +40,8 @@ export default function Trash() {
 
   // Permanent Delete & Empty Confirm Dialogs
   const [showEmptyConfirm, setShowEmptyConfirm] = useState(false);
+  const [showStepUpModal, setShowStepUpModal] = useState(false);
+  const [stepUpAction, setStepUpAction] = useState("empty");
   const [emptyTypedInput, setEmptyTypedInput] = useState("");
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
 
@@ -132,7 +135,7 @@ export default function Trash() {
   };
 
   // Permanent Delete Selected
-  const handlePermanentDeleteSelected = async () => {
+  const handlePermanentDeleteSelected = async (stepUpToken = null) => {
     const ids = Array.from(selectedIds);
     if (ids.length === 0) return;
 
@@ -140,30 +143,44 @@ export default function Trash() {
       for (const id of ids) {
         const item = items.find((i) => i.id === id);
         if (item?.type === "folder") {
-          await driveApi.permanentlyDeleteFolder(id);
+          await driveApi.permanentlyDeleteFolder(id, stepUpToken);
         } else {
-          await driveApi.permanentlyDeleteFile(id);
+          await driveApi.permanentlyDeleteFile(id, false, stepUpToken);
         }
       }
       setShowDeleteConfirm(false);
+      setShowStepUpModal(false);
       setSelectedIds(new Set());
       fetchTrash();
     } catch (err) {
-      alert("Failed to delete permanently: " + err.message);
+      if (err.status === 403 || err.message?.toLowerCase().includes("step-up")) {
+        setShowDeleteConfirm(false);
+        setStepUpAction("delete");
+        setShowStepUpModal(true);
+      } else {
+        alert("Failed to delete permanently: " + err.message);
+      }
     }
   };
 
   // Empty Trash
-  const handleEmptyTrash = async () => {
+  const handleEmptyTrash = async (stepUpToken = null) => {
     try {
-      await driveApi.emptyTrash();
+      await driveApi.emptyTrash(stepUpToken);
       setShowEmptyConfirm(false);
+      setShowStepUpModal(false);
       setEmptyTypedInput("");
       setSelectedIds(new Set());
       fetchTrash();
       setUndoToast({ message: "Trash emptied" });
     } catch (err) {
-      alert("Failed to empty trash: " + err.message);
+      if (err.status === 403 || err.message?.toLowerCase().includes("step-up")) {
+        setShowEmptyConfirm(false);
+        setStepUpAction("empty");
+        setShowStepUpModal(true);
+      } else {
+        alert("Failed to empty trash: " + err.message);
+      }
     }
   };
 
@@ -418,6 +435,25 @@ export default function Trash() {
       {undoToast && (
         <UndoToast message={undoToast.message} onClose={() => setUndoToast(null)} />
       )}
+
+      {/* Step-Up Verification Modal */}
+      <StepUpModal
+        isOpen={showStepUpModal}
+        title={stepUpAction === "empty" ? "Confirm Empty Trash" : "Confirm Permanent Deletion"}
+        description={
+          stepUpAction === "empty"
+            ? "Two-factor authentication is active. Enter your 6-digit authenticator code or recovery code to permanently empty the trash."
+            : "Two-factor authentication is active. Enter your 6-digit authenticator code or recovery code to permanently delete selected items."
+        }
+        onConfirm={(token) => {
+          if (stepUpAction === "empty") {
+            handleEmptyTrash(token);
+          } else {
+            handlePermanentDeleteSelected(token);
+          }
+        }}
+        onCancel={() => setShowStepUpModal(false)}
+      />
     </AppShell>
   );
 }

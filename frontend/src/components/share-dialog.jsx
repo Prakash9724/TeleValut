@@ -1,5 +1,4 @@
-import React, { useEffect, useState } from "react";
-import { QRCodeSVG } from "qrcode.react";
+import React, { useEffect, useState, lazy, Suspense } from "react";
 import {
   X,
   Share2,
@@ -13,7 +12,11 @@ import {
   AlertCircle,
   ExternalLink,
 } from "lucide-react";
-import { shareStore } from "../lib/features";
+import { FEATURES, shareStore } from "../lib/features";
+import { shareApi } from "../lib/api";
+import { m, AnimatePresence, getDialogTransition } from "../lib/motion";
+
+const LazyQRCode = lazy(() => import("qrcode.react").then((m) => ({ default: m.QRCodeSVG })));
 
 function checkPasswordStrength(pwd) {
   if (!pwd) return { label: "", color: "" };
@@ -34,27 +37,67 @@ export function ShareDialog({
   const [showPassword, setShowPassword] = useState(false);
   const [allowDownload, setAllowDownload] = useState(true);
   const [activeShare, setActiveShare] = useState(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
+    let cancelled = false;
     if (isOpen && item) {
-      // Find existing active share link for this item
-      const allShares = shareStore.getAll();
-      const existing = allShares.find(
-        (s) => (s.file_id === item.id || s.folder_id === item.id) && !s.is_revoked
-      );
-      setActiveShare(existing || null);
       setPassword("");
       setCopied(false);
+      if (FEATURES.ENABLE_BACKEND_SHARE) {
+        shareApi
+          .list()
+          .then((res) => {
+            if (cancelled) return;
+            const links = res.links || [];
+            const existing = links.find(
+              (s) => (s.file_id === item.id || s.folder_id === item.id) && !s.is_revoked && !s.is_expired
+            );
+            setActiveShare(existing || null);
+          })
+          .catch(() => {
+            if (!cancelled) setActiveShare(null);
+          });
+      } else {
+        const allShares = shareStore.getAll();
+        const existing = allShares.find(
+          (s) => (s.file_id === item.id || s.folder_id === item.id) && !s.is_revoked
+        );
+        setActiveShare(existing || null);
+      }
     }
+    return () => {
+      cancelled = true;
+    };
   }, [isOpen, item]);
 
   if (!isOpen || !item) return null;
 
-  const isFolder = Boolean(item.isFolder || item.type === "folder");
+  const isFolder = Boolean(item.isFolder || item.is_folder || item.type === "folder" || ("subfolders_count" in item && !("mime_type" in item)));
 
-  const handleCreateShare = () => {
+  const handleCreateShare = async () => {
+    if (isSubmitting) return;
+    setIsSubmitting(true);
     try {
+      if (FEATURES.ENABLE_BACKEND_SHARE) {
+        const payload = {
+          file_id: !isFolder ? item.id : null,
+          folder_id: isFolder ? item.id : null,
+          password: password.trim() || null,
+          allow_download: allowDownload,
+        };
+        if (expiryOption === "custom" && customDate) {
+          payload.expires_at = new Date(`${customDate}T23:59:59`).toISOString();
+        } else if (expiryOption !== "never" && !Number.isNaN(Number(expiryOption))) {
+          payload.expires_in_days = Number(expiryOption);
+        }
+        const newLink = await shareApi.create(payload);
+        setActiveShare(newLink);
+        onToast?.("Share link created");
+        return;
+      }
+
       const expiresIn = expiryOption === "custom" ? customDate : expiryOption;
       const newLink = shareStore.createLink({
         file: !isFolder ? item : null,
@@ -67,14 +110,27 @@ export function ShareDialog({
       onToast?.("Share link created");
     } catch (err) {
       alert("Failed to create link: " + err.message);
+    } finally {
+      setIsSubmitting(false);
     }
   };
 
-  const handleRevokeShare = () => {
-    if (!activeShare) return;
-    shareStore.revoke(activeShare.id);
-    setActiveShare(null);
-    onToast?.("Share link revoked");
+  const handleRevokeShare = async () => {
+    if (!activeShare || isSubmitting) return;
+    setIsSubmitting(true);
+    try {
+      if (FEATURES.ENABLE_BACKEND_SHARE) {
+        await shareApi.revoke(activeShare.id);
+      } else {
+        shareStore.revoke(activeShare.id);
+      }
+      setActiveShare(null);
+      onToast?.("Share link revoked");
+    } catch (err) {
+      alert("Failed to revoke link: " + err.message);
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   const shareUrl = activeShare
@@ -92,13 +148,19 @@ export function ShareDialog({
   const strength = checkPasswordStrength(password);
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label="Share Item"
-      className="fixed inset-0 z-50 bg-ink/50 backdrop-blur-xs flex items-center justify-center p-4 select-none"
-    >
-      <div className="bg-sheet border border-rule rounded-panel shadow-2xl max-w-md w-full p-6 text-ink relative">
+    <AnimatePresence>
+      {isOpen && item && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Share Item"
+          className="fixed inset-0 z-50 bg-ink/50 backdrop-blur-xs flex items-center justify-center p-4 select-none"
+        >
+          <m.div
+            key="share-dialog"
+            {...getDialogTransition()}
+            className="bg-sheet border border-rule rounded-panel shadow-2xl max-w-md w-full p-6 text-ink relative"
+          >
         {/* Header */}
         <div className="flex items-center justify-between pb-3 border-b border-rule">
           <div className="flex items-center gap-2">
@@ -154,7 +216,9 @@ export function ShareDialog({
             {/* QR Code */}
             <div className="flex flex-col items-center justify-center py-2">
               <div className="p-2 bg-white rounded border border-rule shadow-xs">
-                <QRCodeSVG value={shareUrl} size={110} level="M" />
+                <Suspense fallback={<div className="w-[110px] h-[110px] bg-fog animate-pulse" />}>
+                  <LazyQRCode value={shareUrl} size={110} level="M" />
+                </Suspense>
               </div>
               <span className="text-[11px] text-slate mt-2">Scan with camera to open</span>
             </div>
@@ -268,8 +332,10 @@ export function ShareDialog({
             </div>
           </div>
         )}
+        </m.div>
       </div>
-    </div>
+      )}
+    </AnimatePresence>
   );
 }
 

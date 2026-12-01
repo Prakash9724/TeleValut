@@ -1,8 +1,10 @@
+@import "./styles/motion.css";
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
 
 :root {
+  color-scheme: light;
   --tv-fog: #EDF0F3;
   --tv-sheet: #FAFBFC;
   --tv-ink: #1B2433;
@@ -13,6 +15,7 @@
 }
 
 .dark {
+  color-scheme: dark;
   --tv-fog: #161B24;
   --tv-sheet: #1D2430;
   --tv-ink: #E6EAF0;
@@ -37,4 +40,56 @@ body {
 /* Custom hairline borders */
 .border-rule {
   border-color: var(--tv-rule);
+}
+
+/* Hide native scrollbar while retaining momentum scrolling */
+.scrollbar-none {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+.scrollbar-none::-webkit-scrollbar {
+  display: none;
+}
+
+/* High-Performance Rendering & CSS Containment Tokens */
+.contain-strict {
+  contain: strict;
+}
+
+.contain-paint {
+  contain: layout paint;
+}
+
+.content-visibility-auto {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 320px;
+}
+
+/* Instant click feedback with zero input delay (<100ms INP) */
+.active-press {
+  transition: transform 80ms cubic-bezier(0.2, 0, 0, 1);
+}
+.active-press:active {
+  transform: scale(0.98);
+}
+
+/* Optimized Momentum Scrolling & Touchpad Navigation */
+.scroll-momentum {
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: auto;
+  scroll-behavior: auto;
+  touch-action: pan-y;
+}
+
+/* Hairline Top Loading Bar Animation */
+@keyframes loadingBar {
+  0% {
+    transform: translateX(-100%);
+  }
+  50% {
+    transform: translateX(0%);
+  }
+  100% {
+    transform: translateX(100%);
+  }
 }
