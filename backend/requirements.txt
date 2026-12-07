@@ -13,6 +13,7 @@ alembic>=1.13.0
 pillow>=10.0.0
 pillow-heif>=0.18.0
 blurhash-python>=1.2.0
+pymupdf>=1.24.0
 cryptg>=0.4.0
 boto3>=1.35.0
 pyotp>=2.9.0

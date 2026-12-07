@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">TeleVault</string>
+    <string name="backup_notification_channel_name">Camera Roll Auto-Backup</string>
+    <string name="backup_notification_channel_desc">Shows live progress while backing up photos and videos to TeleVault</string>
+</resources>

@@ -1,8 +1,12 @@
 import React, { useState } from "react";
-import { X, Copy, Check, FileText, Folder as FolderIcon, HardDrive, ShieldCheck } from "lucide-react";
+import { Link } from "react-router-dom";
+import { X, Copy, Check, FileText, Folder as FolderIcon, HardDrive, ShieldCheck, MapPin } from "lucide-react";
+import { preferencesStore } from "../lib/preferences";
 
-export function DetailsPanel({ item, onClose, folderPathName = "Home" }) {
+export function DetailsPanel({ item, onClose, folderPathName = "Home", mediaInfo = null }) {
   const [copiedHash, setCopiedHash] = useState(false);
+  const [reportedCategory, setReportedCategory] = useState(false);
+  const [hideGps, setHideGps] = useState(() => Boolean(preferencesStore.get().hideGpsLocation));
 
   if (!item) return null;
 
@@ -14,6 +18,22 @@ export function DetailsPanel({ item, onClose, folderPathName = "Home" }) {
     navigator.clipboard.writeText(hash);
     setCopiedHash(true);
     setTimeout(() => setCopiedHash(false), 2000);
+  };
+
+  const reportWrongCategory = () => {
+    if (!file) return;
+    const payload = {
+      event: "report_wrong_category",
+      file_id: file.id,
+      name: file.name,
+      mime_type: file.mime_type,
+      category: file.category || "other",
+      subtype: file.subtype || "other",
+    };
+    console.info("[TeleVault] Report wrong category:", JSON.stringify(payload));
+    navigator.clipboard?.writeText(JSON.stringify(payload)).catch(() => {});
+    setReportedCategory(true);
+    setTimeout(() => setReportedCategory(false), 2500);
   };
 
   const formatSize = (bytes) => {
@@ -75,10 +95,13 @@ export function DetailsPanel({ item, onClose, folderPathName = "Home" }) {
         </div>
 
         {/* Warning if missing in Telegram */}
-        {file?.is_missing && (
-          <div className="p-2.5 rounded bg-fault/10 border border-fault/20 text-fault text-xs">
-            <span className="font-semibold block mb-0.5">File missing in Telegram</span>
-            The underlying Telegram message has been deleted or is inaccessible.
+        {(file?.is_missing || file?.is_lost) && (
+          <div className="p-2.5 rounded bg-fault/10 border border-fault/20 text-fault text-xs space-y-1">
+            <span className="font-semibold block">File missing in Telegram</span>
+            <p>The underlying Telegram message is inaccessible.</p>
+            <Link to="/settings/storage" className="underline font-medium inline-block">
+              Inspect integrity status
+            </Link>
           </div>
         )}
 
@@ -112,11 +135,94 @@ export function DetailsPanel({ item, onClose, folderPathName = "Home" }) {
             </p>
           </div>
 
+          {file?.updated_at && (
+            <div>
+              <span className="text-slate block text-[11px] mb-0.5">Modified on</span>
+              <p className="font-medium text-ink tabular-nums">
+                {new Date(file.updated_at).toLocaleString(undefined, {
+                  dateStyle: "medium",
+                  timeStyle: "short",
+                })}
+              </p>
+            </div>
+          )}
+
+          {isFile && (
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <span className="text-slate block text-[11px] mb-0.5">Source</span>
+                <p className="font-medium text-ink capitalize">{file?.source || "uploaded"}</p>
+              </div>
+              <div>
+                <span className="text-slate block text-[11px] mb-0.5">Share status</span>
+                <p className="font-medium text-ink">{file?.is_shared ? "Shared via link" : "Private"}</p>
+              </div>
+            </div>
+          )}
+
           {file?.description && (
             <div>
               <span className="text-slate block text-[11px] mb-0.5">Caption</span>
               <p className="text-ink text-xs bg-fog p-2 rounded border border-rule break-words whitespace-pre-wrap">
                 {file.description}
+              </p>
+            </div>
+          )}
+
+          {isFile && (mediaInfo?.camera || file?.width || file?.duration_seconds) && (
+            <div className="pt-2 border-t border-rule space-y-2">
+              {file?.width && file?.height && (
+                <div className="flex justify-between text-xs">
+                  <span className="text-slate">Dimensions</span>
+                  <span className="text-ink font-medium tabular-nums">
+                    {file.width} × {file.height}
+                  </span>
+                </div>
+              )}
+              {mediaInfo?.camera && (
+                <div className="flex justify-between text-xs">
+                  <span className="text-slate">Camera</span>
+                  <span className="text-ink font-medium text-right">{mediaInfo.camera}</span>
+                </div>
+              )}
+              {mediaInfo?.lens && (
+                <div className="flex justify-between text-xs">
+                  <span className="text-slate">Lens</span>
+                  <span className="text-ink font-medium text-right">{mediaInfo.lens}</span>
+                </div>
+              )}
+              {(mediaInfo?.f_number || mediaInfo?.exposure_time || mediaInfo?.iso || mediaInfo?.focal_length) && (
+                <div className="text-[11px] text-slate tabular-nums">
+                  {[mediaInfo.focal_length, mediaInfo.f_number, mediaInfo.exposure_time, mediaInfo.iso ? `ISO ${mediaInfo.iso}` : null]
+                    .filter(Boolean)
+                    .join(" • ")}
+                </div>
+              )}
+            </div>
+          )}
+
+          {isFile && mediaInfo?.gps_label && (
+            <div className="pt-2 border-t border-rule space-y-1.5">
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-slate flex items-center gap-1">
+                  <MapPin className="w-3.5 h-3.5" />
+                  Location
+                </span>
+                <label className="flex items-center gap-1 text-[11px] text-slate cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={hideGps}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setHideGps(next);
+                      preferencesStore.set({ hideGpsLocation: next });
+                    }}
+                  />
+                  Hide location
+                </label>
+              </div>
+              <p className="text-xs font-mono text-ink">
+                {hideGps ? "Hidden for privacy" : mediaInfo.gps_label}
               </p>
             </div>
           )}
@@ -146,9 +252,11 @@ export function DetailsPanel({ item, onClose, folderPathName = "Home" }) {
               <HardDrive className="w-3.5 h-3.5 text-slate shrink-0" />
               <span>
                 {isFile
-                  ? file?.size && file.size > 1.5 * 1024 * 1024 * 1024
-                    ? "Stored in 1.5 GB parts in Telegram"
-                    : "Stored as 1 document in Telegram"
+                  ? (file?.parts_count && file.parts_count > 1)
+                    ? `Stored in ${file.parts_count} parts in Telegram`
+                    : file?.size && file.size > 1.5 * 1024 * 1024 * 1024
+                      ? "Stored in multiple 1.5 GB parts in Telegram"
+                      : "Stored in 1 part in Telegram"
                   : "Metadata stored in SQLite"}
               </span>
             </div>
@@ -157,6 +265,27 @@ export function DetailsPanel({ item, onClose, folderPathName = "Home" }) {
               <ShieldCheck className="w-3.5 h-3.5 text-slate shrink-0" />
               <span>Original uncompressed quality</span>
             </div>
+
+            {isFile && (
+              <div className="pt-2 flex items-center justify-between gap-2 text-xs">
+                <span className="text-slate">
+                  Category:{" "}
+                  <span className="font-medium text-ink capitalize">
+                    {file?.category || "other"}
+                  </span>
+                  {file?.subtype && file.subtype !== file.category && file.subtype !== "other" && (
+                    <span className="text-slate"> ({file.subtype})</span>
+                  )}
+                </span>
+                <button
+                  type="button"
+                  onClick={reportWrongCategory}
+                  className="text-[11px] text-slate hover:text-ink underline"
+                >
+                  {reportedCategory ? "Logged" : "Report wrong category"}
+                </button>
+              </div>
+            )}
           </div>
         </div>
       </div>

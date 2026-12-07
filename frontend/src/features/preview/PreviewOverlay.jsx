@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState, Suspense, lazy } from "react";
-import { useSearchParams } from "react-router-dom";
+import { useSearchParams, Link } from "react-router-dom";
 import {
   X,
   ChevronLeft,
@@ -19,15 +19,23 @@ import {
   Pause,
   SkipBack,
   SkipForward,
-  FileText,
   AlertCircle,
   RefreshCw,
-  Sliders,
+  FolderInput,
+  Shuffle,
+  Repeat,
+  Subtitles,
+  Lock,
+  Unlock,
+  Clock,
+  ExternalLink,
 } from "lucide-react";
-import { authApi, driveApi, getToken } from "../../lib/api";
+import { authApi, driveApi, getDownloadUrl, getToken } from "../../lib/api";
 import { useThumbnail, preloadThumbnail } from "../media/useThumbnail";
 import { FileTypeIcon, getFileCategory } from "../media/FileTypeIcon";
 import { DetailsPanel } from "../../components/details-panel";
+import { ShareDialog } from "../../components/share-dialog";
+import { MoveDialog } from "../../components/move-dialog";
 import { ErrorBoundary } from "../../components/error-boundary";
 import { perf } from "../../lib/perf";
 import { favoritesStore } from "../../lib/features";
@@ -35,6 +43,8 @@ import { m, AnimatePresence, motionSpring, motionEasings } from "../../lib/motio
 
 const PdfViewer = lazy(() => import("./PdfViewer"));
 const TextViewer = lazy(() => import("./TextViewer"));
+const ArchiveViewer = lazy(() => import("./ArchiveViewer"));
+const OfficeViewer = lazy(() => import("./OfficeViewer"));
 
 /**
  * Format helper for bytes
@@ -80,16 +90,42 @@ export function PreviewOverlay({
   const previewId = searchParams.get("preview");
 
   const [activeItem, setActiveItem] = useState(null);
+  const [mediaInfo, setMediaInfo] = useState(null);
   const [isLoadingMeta, setIsLoadingMeta] = useState(false);
   const [metaError, setMetaError] = useState(null);
   const [showDetails, setShowDetails] = useState(false);
+  const [showShareDialog, setShowShareDialog] = useState(false);
+  const [showMoveDialog, setShowMoveDialog] = useState(false);
+  const [barsVisible, setBarsVisible] = useState(true);
   const [isFav, setIsFav] = useState(false);
+
+  // Slideshow state for photos
+  const [isSlideshow, setIsSlideshow] = useState(false);
+  const [slideshowIntervalSec, setSlideshowIntervalSec] = useState(5);
+  const [slideshowLoop, setSlideshowLoop] = useState(true);
+  const [slideshowShuffle, setSlideshowShuffle] = useState(false);
+
+  // External image zoom triggers (+ / - keyboard)
+  const [externalZoomDelta, setExternalZoomDelta] = useState(null);
 
   useEffect(() => {
     if (activeItem) {
-      setIsFav(favoritesStore.isFavorite(activeItem.id));
+      setIsFav(Boolean(activeItem.is_favorite) || favoritesStore.isFavorite(activeItem.id));
     }
   }, [activeItem]);
+
+  useEffect(() => {
+    if (!activeItem?.id || !showDetails) {
+      setMediaInfo(null);
+      return;
+    }
+    const ctrl = new AbortController();
+    driveApi
+      .getMediaInfo(activeItem.id, { signal: ctrl.signal })
+      .then((res) => setMediaInfo(res))
+      .catch(() => setMediaInfo(null));
+    return () => ctrl.abort();
+  }, [activeItem?.id, showDetails]);
 
   const handleToggleFavorite = useCallback(() => {
     if (!activeItem) return;
@@ -197,16 +233,48 @@ export function PreviewOverlay({
     }
   }, [currentIndex, items]);
 
+  // Slideshow timer for photos
+  useEffect(() => {
+    if (!previewId || !isSlideshow || items.length <= 1) return;
+    const cat = getFileCategory(activeItem?.mime_type, activeItem?.name);
+    if (cat !== "image") return;
+    const timer = setInterval(() => {
+      if (slideshowShuffle) {
+        const nextIdx = Math.floor(Math.random() * items.length);
+        navigateTo(nextIdx);
+      } else if (hasNext) {
+        navigateTo(currentIndex + 1);
+      } else if (slideshowLoop) {
+        navigateTo(0);
+      } else {
+        setIsSlideshow(false);
+      }
+    }, slideshowIntervalSec * 1000);
+    return () => clearInterval(timer);
+  }, [
+    previewId,
+    isSlideshow,
+    slideshowIntervalSec,
+    slideshowLoop,
+    slideshowShuffle,
+    hasNext,
+    currentIndex,
+    items.length,
+    activeItem,
+    navigateTo,
+  ]);
+
   // Keyboard navigation
   useEffect(() => {
     if (!previewId) return;
 
     const onKeyDown = (e) => {
       // Don't intercept if user is typing in an input
-      if (["INPUT", "TEXTAREA"].includes(document.activeElement?.tagName)) return;
+      if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) return;
 
       if (e.key === "Escape") {
         e.preventDefault();
+        setIsSlideshow(false);
         handleClose();
       } else if (e.key === "ArrowLeft" && hasPrevious) {
         e.preventDefault();
@@ -214,6 +282,15 @@ export function PreviewOverlay({
       } else if (e.key === "ArrowRight" && hasNext) {
         e.preventDefault();
         navigateTo(currentIndex + 1);
+      } else if (e.key === "+" || e.key === "=") {
+        e.preventDefault();
+        setExternalZoomDelta({ delta: 0.35, seq: Date.now() });
+      } else if (e.key === "-") {
+        e.preventDefault();
+        setExternalZoomDelta({ delta: -0.35, seq: Date.now() });
+      } else if (e.key === " " && getFileCategory(activeItem?.mime_type, activeItem?.name) === "image") {
+        e.preventDefault();
+        setIsSlideshow((s) => !s);
       } else if (e.key === "i" || e.key === "I") {
         e.preventDefault();
         setShowDetails((prev) => !prev);
@@ -228,22 +305,34 @@ export function PreviewOverlay({
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [previewId, hasPrevious, hasNext, currentIndex, navigateTo, handleClose]);
+  }, [previewId, hasPrevious, hasNext, currentIndex, navigateTo, handleClose, activeItem]);
 
-  // Touch swipe support
-  const touchStartXRef = useRef(null);
+  // Touch swipe horizontal (neighbour) & vertical down-to-close with velocity
+  const touchStartRef = useRef(null);
   const handleTouchStart = (e) => {
-    touchStartXRef.current = e.touches[0].clientX;
+    touchStartRef.current = {
+      x: e.touches[0].clientX,
+      y: e.touches[0].clientY,
+      ts: performance.now(),
+    };
   };
   const handleTouchEnd = (e) => {
-    if (touchStartXRef.current === null) return;
-    const diff = e.changedTouches[0].clientX - touchStartXRef.current;
-    if (diff > 50 && hasPrevious) {
+    if (!touchStartRef.current) return;
+    const dx = e.changedTouches[0].clientX - touchStartRef.current.x;
+    const dy = e.changedTouches[0].clientY - touchStartRef.current.y;
+    const dt = Math.max(1, performance.now() - touchStartRef.current.ts);
+    const vy = dy / dt;
+    touchStartRef.current = null;
+
+    if (dy > 90 && Math.abs(dy) > Math.abs(dx) * 1.4 && (vy > 0.35 || dy > 160)) {
+      handleClose();
+      return;
+    }
+    if (dx > 50 && Math.abs(dx) > Math.abs(dy) && hasPrevious) {
       navigateTo(currentIndex - 1);
-    } else if (diff < -50 && hasNext) {
+    } else if (dx < -50 && Math.abs(dx) > Math.abs(dy) && hasNext) {
       navigateTo(currentIndex + 1);
     }
-    touchStartXRef.current = null;
   };
 
   // Actions
@@ -302,39 +391,111 @@ export function PreviewOverlay({
       onTouchStart={handleTouchStart}
       onTouchEnd={handleTouchEnd}
     >
-      {/* Top Bar */}
-      <header className="h-12 bg-sheet/95 border-b border-rule flex items-center justify-between px-4 text-ink shrink-0 z-10">
+      {/* Top Bar (hides on tap during fullscreen viewing) */}
+      <header
+        className={`h-12 bg-sheet/95 border-b border-rule flex items-center justify-between px-4 text-ink shrink-0 z-10 transition-opacity duration-150 ${
+          barsVisible || showDetails ? "opacity-100" : "opacity-0 pointer-events-none"
+        }`}
+      >
         <div className="flex items-center gap-3 min-w-0 mr-4">
           <FileTypeIcon mimeType={activeItem?.mime_type} fileName={activeItem?.name} size={18} />
-          <h2 className="text-sm font-medium truncate max-w-sm sm:max-w-md md:max-w-lg">
+          <h2 className="text-sm font-medium truncate max-w-xs sm:max-w-md md:max-w-lg">
             {activeItem?.name || "Loading..."}
           </h2>
         </div>
 
         {/* Action icons */}
         <div className="flex items-center gap-1 shrink-0">
+          {getFileCategory(activeItem?.mime_type, activeItem?.name) === "image" && (
+            <div className="hidden sm:flex items-center gap-1 mr-1 bg-fog border border-rule rounded-btn px-1.5 py-0.5 text-[11px]">
+              <button
+                type="button"
+                onClick={() => setIsSlideshow((s) => !s)}
+                className="flex items-center gap-1 px-1 py-0.5 rounded hover:bg-sheet"
+                title="Slideshow (Space)"
+              >
+                {isSlideshow ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
+                <span>Slideshow</span>
+              </button>
+              {isSlideshow && (
+                <>
+                  <select
+                    aria-label="Slideshow interval"
+                    value={slideshowIntervalSec}
+                    onChange={(e) => setSlideshowIntervalSec(Number(e.target.value))}
+                    className="bg-transparent outline-none"
+                  >
+                    <option value={3}>3s</option>
+                    <option value={5}>5s</option>
+                    <option value={10}>10s</option>
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => setSlideshowLoop((l) => !l)}
+                    className={`p-0.5 rounded ${slideshowLoop ? "text-ink font-semibold" : "text-slate"}`}
+                    title="Loop slideshow"
+                  >
+                    <Repeat className="w-3 h-3" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSlideshowShuffle((sh) => !sh)}
+                    className={`p-0.5 rounded ${slideshowShuffle ? "text-ink font-semibold" : "text-slate"}`}
+                    title="Shuffle slideshow"
+                  >
+                    <Shuffle className="w-3 h-3" />
+                  </button>
+                </>
+              )}
+            </div>
+          )}
+
           <button
             type="button"
             onClick={handleDownload}
             className="p-1.5 rounded hover:bg-fog text-slate hover:text-ink transition-colors"
-            title="Download (D)"
+            title="Download"
+            aria-label="Download file"
           >
             <Download className="w-4 h-4" />
           </button>
+          <a
+            href={activeItem ? getDownloadUrl(activeItem.id) : "#"}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="p-1.5 rounded hover:bg-fog text-slate hover:text-ink transition-colors hidden sm:inline-flex"
+            title="Open in new tab"
+            aria-label="Open in new tab"
+          >
+            <ExternalLink className="w-4 h-4" />
+          </a>
           <button
             type="button"
-            onClick={handleShare}
+            onClick={() => setShowShareDialog(true)}
             className="p-1.5 rounded hover:bg-fog text-slate hover:text-ink transition-colors"
-            title="Copy share link"
+            title="Share link"
+            aria-label="Share file"
           >
             <Share2 className="w-4 h-4" />
           </button>
           {!readOnly && (
             <button
               type="button"
+              onClick={() => setShowMoveDialog(true)}
+              className="p-1.5 rounded hover:bg-fog text-slate hover:text-ink transition-colors"
+              title="Move to folder"
+              aria-label="Move to folder"
+            >
+              <FolderInput className="w-4 h-4" />
+            </button>
+          )}
+          {!readOnly && (
+            <button
+              type="button"
               onClick={handleDelete}
               className="p-1.5 rounded hover:bg-fog text-slate hover:text-fault transition-colors"
-              title="Delete item"
+              title="Delete item (Del)"
+              aria-label="Delete item"
             >
               <Trash2 className="w-4 h-4" />
             </button>
@@ -346,6 +507,7 @@ export function PreviewOverlay({
               isFav ? "text-marigold" : "text-slate hover:text-ink"
             }`}
             title="Favourite (F)"
+            aria-label="Favorite item"
           >
             <Star className={`w-4 h-4 ${isFav ? "fill-marigold" : ""}`} />
           </button>
@@ -355,7 +517,8 @@ export function PreviewOverlay({
             className={`p-1.5 rounded transition-colors ${
               showDetails ? "bg-fog text-ink" : "text-slate hover:text-ink hover:bg-fog"
             }`}
-            title="Toggle Details"
+            title="Toggle Info (I)"
+            aria-label="Toggle details"
           >
             <Info className="w-4 h-4" />
           </button>
@@ -365,6 +528,7 @@ export function PreviewOverlay({
             onClick={handleClose}
             className="p-1.5 rounded hover:bg-fog text-slate hover:text-ink transition-colors"
             title="Close (Esc)"
+            aria-label="Close preview"
           >
             <X className="w-4 h-4" />
           </button>
@@ -425,7 +589,14 @@ export function PreviewOverlay({
                 className="w-full h-full flex items-center justify-center"
               >
                 <ErrorBoundary key={activeItem.id}>
-                  <ItemViewer file={activeItem} />
+                  <ItemViewer
+                    file={activeItem}
+                    items={items}
+                    currentIndex={currentIndex}
+                    onNavigate={navigateTo}
+                    onToggleBars={() => setBarsVisible((b) => !b)}
+                    externalZoomDelta={externalZoomDelta}
+                  />
                 </ErrorBoundary>
               </m.div>
             </AnimatePresence>
@@ -456,15 +627,42 @@ export function PreviewOverlay({
               className="h-full border-l border-rule bg-sheet shrink-0 z-20 shadow-lg overflow-hidden"
             >
               <div className="w-[280px] h-full">
-                <DetailsPanel item={activeItem} onClose={() => setShowDetails(false)} />
+                <DetailsPanel
+                  item={activeItem}
+                  folderPathName={mediaInfo?.folder_path || activeItem?.folder_path || "Home"}
+                  mediaInfo={mediaInfo}
+                  onClose={() => setShowDetails(false)}
+                />
               </div>
             </m.div>
           )}
         </AnimatePresence>
       </div>
 
+      {/* Share & Move dialogs inside viewer */}
+      {showShareDialog && activeItem && (
+        <ShareDialog
+          isOpen={showShareDialog}
+          onClose={() => setShowShareDialog(false)}
+          item={activeItem}
+          onToast={() => {}}
+        />
+      )}
+      {showMoveDialog && activeItem && (
+        <MoveDialog
+          isOpen={showMoveDialog}
+          onClose={() => setShowMoveDialog(false)}
+          itemsToMoveCount={1}
+          onMove={async (targetFolderId) => {
+            await driveApi.updateFile(activeItem.id, { folder_id: targetFolderId || "root" });
+            setShowMoveDialog(false);
+            onItemUpdated?.(activeItem.id);
+          }}
+        />
+      )}
+
       {/* Filmstrip of neighbours */}
-      {items && items.length > 1 && (
+      {items && items.length > 1 && (barsVisible || showDetails) && (
         <div className="h-14 bg-sheet/90 border-t border-rule/50 flex items-center justify-start sm:justify-center px-4 shrink-0 overflow-x-auto gap-2 z-10 scrollbar-none">
           {items
             .slice(Math.max(0, currentIndex - 8), Math.min(items.length, currentIndex + 9))
@@ -537,16 +735,55 @@ function FilmstripThumb({ item }) {
 /**
  * ItemViewer Dispatches format-specific viewer components
  */
-function ItemViewer({ file }) {
+function ItemViewer({ file, items, currentIndex, onNavigate, onToggleBars, externalZoomDelta }) {
+  if (file?.is_missing || file?.is_lost) {
+    return (
+      <div className="bg-sheet border border-rule rounded-panel p-6 max-w-sm text-center shadow-lg text-ink space-y-3">
+        <AlertCircle className="w-9 h-9 text-fault mx-auto" />
+        <h3 className="text-sm font-semibold">Missing in Telegram</h3>
+        <p className="text-xs text-slate">
+          This file could not be located in your Telegram storage channel ({file.name}).
+        </p>
+        <Link
+          to="/settings/storage"
+          className="inline-block px-3 py-1.5 bg-ink text-sheet text-xs font-medium rounded-btn hover:opacity-90"
+        >
+          Inspect integrity & storage
+        </Link>
+      </div>
+    );
+  }
+
   const category = getFileCategory(file.mime_type, file.name);
+  const subtype = (file.subtype || "").toLowerCase();
 
   switch (category) {
     case "image":
-      return <ImageViewer file={file} />;
+      return (
+        <ImageViewer
+          file={file}
+          onToggleBars={onToggleBars}
+          externalZoomDelta={externalZoomDelta}
+        />
+      );
     case "video":
-      return <VideoViewer file={file} />;
+      return (
+        <VideoViewer
+          file={file}
+          items={items}
+          currentIndex={currentIndex}
+          onNavigate={onNavigate}
+        />
+      );
     case "audio":
-      return <AudioViewer file={file} />;
+      return (
+        <AudioViewer
+          file={file}
+          items={items}
+          currentIndex={currentIndex}
+          onNavigate={onNavigate}
+        />
+      );
     case "pdf":
       return (
         <Suspense fallback={<div className="text-sheet/70 text-xs">Loading PDF viewer...</div>}>
@@ -560,48 +797,105 @@ function ItemViewer({ file }) {
           <TextViewer file={file} />
         </Suspense>
       );
+    case "archive":
+      return (
+        <Suspense fallback={<div className="text-sheet/70 text-xs">Reading archive...</div>}>
+          <ArchiveViewer file={file} />
+        </Suspense>
+      );
+    case "document":
+    case "spreadsheet":
+    case "presentation":
+      return (
+        <Suspense fallback={<div className="text-sheet/70 text-xs">Preparing document preview...</div>}>
+          <OfficeViewer file={file} />
+        </Suspense>
+      );
     default:
+      if (subtype === "ebook") {
+        return (
+          <Suspense fallback={<div className="text-sheet/70 text-xs">Loading ebook card...</div>}>
+            <OfficeViewer file={file} />
+          </Suspense>
+        );
+      }
       return <FallbackCard file={file} category={category} />;
   }
 }
 
 /**
- * 1. Image Viewer: Low-res thumbnail first, smooth swap, zoom (wheel, click), pan, rotate.
+ * 1. Image Viewer: Progressive load, 8x focal zoom, pan, fit/fill, rotate, original download progress.
  */
-function ImageViewer({ file }) {
+function ImageViewer({ file, onToggleBars, externalZoomDelta }) {
   const [zoom, setZoom] = useState(1);
   const [rotation, setRotation] = useState(0);
+  const [fitMode, setFitMode] = useState("contain"); // "contain" | "cover"
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [isDragging, setIsDragging] = useState(false);
   const dragStartRef = useRef({ x: 0, y: 0 });
 
-  // Thumbnail low-res
   const { blobUrl: thumbUrl } = useThumbnail(file);
-
-  // Full image high-res
   const [fullUrl, setFullUrl] = useState(null);
   const [isFullLoading, setIsFullLoading] = useState(true);
 
-  // Original raw file
   const [isViewingOriginal, setIsViewingOriginal] = useState(false);
   const [isLoadingOriginal, setIsLoadingOriginal] = useState(false);
+  const [originalProgress, setOriginalProgress] = useState({ loaded: 0, total: file.size || 0, speedBps: 0 });
   const [originalUrl, setOriginalUrl] = useState(null);
+  const originalAbortRef = useRef(null);
+
+  useEffect(() => {
+    if (externalZoomDelta) {
+      setZoom((z) => Math.max(0.5, Math.min(8, Number((z + externalZoomDelta.delta).toFixed(2)))));
+    }
+  }, [externalZoomDelta]);
 
   const handleLoadOriginal = async () => {
+    if (isLoadingOriginal) return;
+    const ctrl = new AbortController();
+    originalAbortRef.current = ctrl;
     setIsLoadingOriginal(true);
+    setOriginalProgress({ loaded: 0, total: file.size || 0, speedBps: 0 });
     try {
       const token = authApi.getToken();
       const res = await fetch(`/api/files/${file.id}/download`, {
+        signal: ctrl.signal,
         headers: token ? { Authorization: `Bearer ${token}` } : {},
       });
       if (!res.ok) throw new Error("Failed to load original");
-      const blob = await res.blob();
+      const contentLen = parseInt(res.headers.get("content-length") || String(file.size || 0), 10);
+      if (!res.body?.getReader) {
+        const blob = await res.blob();
+        setOriginalUrl(URL.createObjectURL(blob));
+        setIsViewingOriginal(true);
+        return;
+      }
+      const reader = res.body.getReader();
+      const chunks = [];
+      let loaded = 0;
+      const startTime = performance.now();
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+        loaded += value.byteLength;
+        const elapsedSec = Math.max(0.1, (performance.now() - startTime) / 1000);
+        setOriginalProgress({
+          loaded,
+          total: contentLen,
+          speedBps: Math.round(loaded / elapsedSec),
+        });
+      }
+      const blob = new Blob(chunks, { type: file.mime_type || "image/jpeg" });
       setOriginalUrl(URL.createObjectURL(blob));
       setIsViewingOriginal(true);
-    } catch {
-      alert("Failed to load original image");
+    } catch (err) {
+      if (err?.name !== "AbortError") {
+        // user canceled or network error
+      }
     } finally {
       setIsLoadingOriginal(false);
+      originalAbortRef.current = null;
     }
   };
 
@@ -659,18 +953,36 @@ function ImageViewer({ file }) {
 
     return () => {
       abort.abort();
+      originalAbortRef.current?.abort?.();
     };
   }, [file.id]);
 
+  // Revoke object URLs cleanly on unmount/item switch to prevent leaks across 200 cycles
+  useEffect(() => {
+    return () => {
+      if (fullUrl) URL.revokeObjectURL(fullUrl);
+    };
+  }, [fullUrl]);
+
+  useEffect(() => {
+    return () => {
+      if (originalUrl) URL.revokeObjectURL(originalUrl);
+    };
+  }, [originalUrl]);
+
   const handleWheel = (e) => {
     e.preventDefault();
-    const delta = e.deltaY > 0 ? -0.2 : 0.2;
-    setZoom((z) => Math.max(0.5, Math.min(5, z + delta)));
+    const delta = e.deltaY > 0 ? -0.25 : 0.25;
+    setZoom((z) => {
+      const next = Math.max(0.5, Math.min(8, Number((z + delta).toFixed(2))));
+      if (next <= 1) setPan({ x: 0, y: 0 });
+      return next;
+    });
   };
 
   const handleDoubleClick = () => {
     if (zoom === 1) {
-      setZoom(2);
+      setZoom(2.5);
     } else {
       setZoom(1);
       setPan({ x: 0, y: 0 });
@@ -704,6 +1016,9 @@ function ImageViewer({ file }) {
       onMouseUp={handleMouseUp}
       onMouseLeave={handleMouseUp}
       onDoubleClick={handleDoubleClick}
+      onClick={(e) => {
+        if (e.target === e.currentTarget && onToggleBars) onToggleBars();
+      }}
     >
       <div
         className="transition-transform duration-100 ease-out select-none max-w-full max-h-full flex items-center justify-center"
@@ -715,7 +1030,9 @@ function ImageViewer({ file }) {
           <img
             src={originalUrl || fullUrl || thumbUrl}
             alt={file.name}
-            className={`max-w-[90vw] max-h-[80vh] object-contain transition-opacity duration-300 ${
+            className={`${
+              fitMode === "cover" ? "w-[92vw] h-[82vh] object-cover" : "max-w-[90vw] max-h-[80vh] object-contain"
+            } transition-opacity duration-300 ${
               originalUrl || fullUrl ? "opacity-100" : "opacity-80 blur-[1px]"
             }`}
             draggable={false}
@@ -737,22 +1054,30 @@ function ImageViewer({ file }) {
       <div className="absolute bottom-4 left-1/2 -translate-x-1/2 bg-sheet/90 backdrop-blur border border-rule rounded-btn px-2.5 py-1 flex items-center gap-2 text-ink shadow z-10">
         <button
           type="button"
-          onClick={() => setZoom((z) => Math.max(0.5, z - 0.25))}
+          onClick={() => setZoom((z) => Math.max(0.5, Number((z - 0.35).toFixed(2))))}
           className="p-1 hover:bg-fog rounded"
-          title="Zoom out"
+          title="Zoom out (-)"
         >
           <ZoomOut className="w-3.5 h-3.5" />
         </button>
         <span className="text-xs font-mono w-12 text-center">{Math.round(zoom * 100)}%</span>
         <button
           type="button"
-          onClick={() => setZoom((z) => Math.min(5, z + 0.25))}
+          onClick={() => setZoom((z) => Math.min(8, Number((z + 0.35).toFixed(2))))}
           className="p-1 hover:bg-fog rounded"
-          title="Zoom in"
+          title="Zoom in (+)"
         >
           <ZoomIn className="w-3.5 h-3.5" />
         </button>
         <div className="w-[1px] h-3 bg-rule" />
+        <button
+          type="button"
+          onClick={() => setFitMode((m) => (m === "contain" ? "cover" : "contain"))}
+          className="text-[11px] px-1.5 py-0.5 rounded hover:bg-fog text-ink"
+          title="Toggle Fit / Fill"
+        >
+          {fitMode === "contain" ? "Fit" : "Fill"}
+        </button>
         <button
           type="button"
           onClick={() => setRotation((r) => (r + 90) % 360)}
@@ -764,15 +1089,30 @@ function ImageViewer({ file }) {
         <div className="w-[1px] h-3 bg-rule" />
         {isViewingOriginal ? (
           <span className="text-[11px] px-2 py-0.5 rounded bg-marigold/20 text-marigold font-medium">Original</span>
+        ) : isLoadingOriginal ? (
+          <div className="flex items-center gap-1.5 text-[11px]">
+            <span className="tabular-nums text-ink">
+              {originalProgress.total > 0
+                ? `${Math.min(100, Math.round((originalProgress.loaded / originalProgress.total) * 100))}%`
+                : formatFileSize(originalProgress.loaded)}
+              {originalProgress.speedBps > 0 ? ` (${formatFileSize(originalProgress.speedBps)}/s)` : ""}
+            </span>
+            <button
+              type="button"
+              onClick={() => originalAbortRef.current?.abort?.()}
+              className="text-fault underline"
+            >
+              Cancel
+            </button>
+          </div>
         ) : (
           <button
             type="button"
             onClick={handleLoadOriginal}
-            disabled={isLoadingOriginal}
             className="text-[11px] px-2 py-0.5 rounded hover:bg-fog text-ink font-medium transition-colors"
             title="Download & view full original resolution"
           >
-            {isLoadingOriginal ? "Loading..." : "View original"}
+            View original
           </button>
         )}
         <button
@@ -783,7 +1123,7 @@ function ImageViewer({ file }) {
             setRotation(0);
           }}
           className="p-1 hover:bg-fog rounded"
-          title="Reset Fit"
+          title="Reset Fit (0)"
         >
           <Maximize2 className="w-3.5 h-3.5" />
         </button>
@@ -793,16 +1133,25 @@ function ImageViewer({ file }) {
 }
 
 /**
- * 2. Video Viewer: Native Range streaming, remembers position, PiP, speed menu, keyboard.
+ * 2. Video Viewer: Range streaming, 0.25x-3x, subtitles, aspect ratio, resume, stall hint, codec fallback.
  */
-function VideoViewer({ file }) {
+function VideoViewer({ file, items = [], currentIndex = -1, onNavigate }) {
   const videoRef = useRef(null);
   const [playbackSpeed, setPlaybackSpeed] = useState(1);
   const [codecError, setCodecError] = useState(false);
+  const [isLooping, setIsLooping] = useState(false);
+  const [isLocked, setIsLocked] = useState(false);
+  const [aspectMode, setAspectMode] = useState("fit"); // fit | fill | 16:9 | 4:3
+  const [isBuffering, setIsBuffering] = useState(false);
+  const [isSlowLoading, setIsSlowLoading] = useState(false);
+  const [resumePromptSec, setResumePromptSec] = useState(0);
+  const [subtitleTracks, setSubtitleTracks] = useState([]);
+  const [activeSubId, setActiveSubId] = useState("");
   const { blobUrl: posterUrl } = useThumbnail(file);
 
   const [isControlsVisible, setIsControlsVisible] = useState(true);
   const idleTimerRef = useRef(null);
+  const slowTimerRef = useRef(null);
 
   const resetIdleTimer = useCallback(() => {
     setIsControlsVisible(true);
@@ -823,20 +1172,42 @@ function VideoViewer({ file }) {
   const streamUrl = `/api/files/${file.id}/stream${token ? `?token=${encodeURIComponent(token)}` : ""}`;
   const posKey = `televault_vid_pos_${file.id}`;
 
-  // Restore saved position
+  // Check saved resume position & load sidecar .srt/.vtt subtitles
   useEffect(() => {
-    const video = videoRef.current;
-    if (!video) return;
-
+    setCodecError(false);
+    setResumePromptSec(0);
+    setSubtitleTracks([]);
+    setActiveSubId("");
     try {
       const savedPos = parseFloat(localStorage.getItem(posKey) || "0");
-      if (savedPos > 0 && !isNaN(savedPos)) {
-        video.currentTime = savedPos;
+      if (savedPos > 5 && !isNaN(savedPos)) {
+        setResumePromptSec(Math.floor(savedPos));
       }
     } catch {
       // ignore
     }
 
+    const ctrl = new AbortController();
+    driveApi
+      .getSubtitles(file.id, { signal: ctrl.signal })
+      .then((res) => {
+        const list = res?.tracks || [];
+        setSubtitleTracks(list);
+        if (list.length > 0 && list[0].matched_name) {
+          setActiveSubId(list[0].id);
+        }
+      })
+      .catch(() => {});
+
+    if ("mediaSession" in navigator) {
+      try {
+        navigator.mediaSession.metadata = new MediaMetadata({ title: file.name, artist: "TeleVault" });
+      } catch {
+        // ignore
+      }
+    }
+
+    const video = videoRef.current;
     const interval = setInterval(() => {
       if (video && !video.paused) {
         localStorage.setItem(posKey, String(video.currentTime));
@@ -844,12 +1215,14 @@ function VideoViewer({ file }) {
     }, 2000);
 
     return () => {
+      ctrl.abort();
       clearInterval(interval);
+      if (slowTimerRef.current) clearTimeout(slowTimerRef.current);
       if (video) {
         localStorage.setItem(posKey, String(video.currentTime));
       }
     };
-  }, [file.id, posKey]);
+  }, [file.id, file.name, posKey]);
 
   // Video keyboard shortcuts: Space, J/L (10s), Arrows, F, M
   useEffect(() => {
@@ -934,49 +1307,208 @@ function VideoViewer({ file }) {
     );
   }
 
+  const prevVideoIdx = items
+    .slice(0, Math.max(0, currentIndex))
+    .reverse()
+    .findIndex((it) => getFileCategory(it.mime_type, it.name) === "video");
+  const nextVideoOffset = items
+    .slice(currentIndex + 1)
+    .findIndex((it) => getFileCategory(it.mime_type, it.name) === "video");
+
+  const aspectClass =
+    aspectMode === "fill"
+      ? "w-[90vw] h-[75vh] object-cover"
+      : aspectMode === "16:9"
+        ? "aspect-video w-[85vw] max-h-[75vh] object-cover"
+        : aspectMode === "4:3"
+          ? "aspect-[4/3] w-[80vw] max-h-[75vh] object-cover"
+          : "max-w-[90vw] max-h-[75vh] object-contain";
+
   return (
     <div
       onMouseMove={resetIdleTimer}
       onTouchStart={resetIdleTimer}
       className="relative w-full h-full flex flex-col items-center justify-center p-4"
     >
-      <video
-        ref={videoRef}
-        src={streamUrl}
-        poster={posterUrl || undefined}
-        controls
-        playsInline
-        onError={() => setCodecError(true)}
-        className="max-w-[90vw] max-h-[75vh] rounded-panel bg-black shadow-lg"
-      />
+      {resumePromptSec > 0 && (
+        <div className="mb-2 bg-sheet border border-rule rounded-btn px-3 py-1.5 text-xs text-ink flex items-center gap-3 shadow z-20">
+          <span>
+            Resume from {Math.floor(resumePromptSec / 60)}:{String(resumePromptSec % 60).padStart(2, "0")}?
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              if (videoRef.current) videoRef.current.currentTime = resumePromptSec;
+              setResumePromptSec(0);
+            }}
+            className="px-2 py-0.5 bg-ink text-sheet rounded text-[11px] font-medium"
+          >
+            Resume
+          </button>
+          <button
+            type="button"
+            onClick={() => setResumePromptSec(0)}
+            className="text-slate hover:text-ink text-[11px]"
+          >
+            Start over
+          </button>
+        </div>
+      )}
 
-      {/* Speed & PiP controls (auto-fades after 2.5s idle) */}
+      <div className="relative flex items-center justify-center">
+        <video
+          ref={videoRef}
+          src={streamUrl}
+          poster={posterUrl || undefined}
+          controls={!isLocked}
+          loop={isLooping}
+          playsInline
+          onWaiting={() => {
+            setIsBuffering(true);
+            if (slowTimerRef.current) clearTimeout(slowTimerRef.current);
+            slowTimerRef.current = setTimeout(() => setIsSlowLoading(true), 6000);
+          }}
+          onPlaying={() => {
+            setIsBuffering(false);
+            setIsSlowLoading(false);
+            if (slowTimerRef.current) clearTimeout(slowTimerRef.current);
+          }}
+          onCanPlay={() => {
+            setIsBuffering(false);
+            setIsSlowLoading(false);
+            if (slowTimerRef.current) clearTimeout(slowTimerRef.current);
+          }}
+          onError={() => setCodecError(true)}
+          className={`${aspectClass} rounded-panel bg-black shadow-lg`}
+        >
+          {subtitleTracks.map((tr) => (
+            <track
+              key={tr.id}
+              kind="subtitles"
+              label={tr.name}
+              srcLang={tr.lang || "en"}
+              src={`${tr.url}${token ? `?token=${encodeURIComponent(token)}` : ""}`}
+              default={tr.id === activeSubId}
+            />
+          ))}
+        </video>
+
+        {isBuffering && (
+          <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none gap-2">
+            <RefreshCw className="w-7 h-7 animate-spin text-white" />
+            {isSlowLoading && (
+              <span className="px-2.5 py-1 rounded bg-ink/85 text-sheet text-[11px]">
+                Telegram is slow, still loading...
+              </span>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Controls Bar */}
       <div
-        className={`mt-3 flex items-center gap-2 bg-sheet/90 border border-rule px-3 py-1.5 rounded-btn text-xs text-ink shadow transition-opacity duration-200 ${
+        className={`mt-3 flex flex-wrap items-center gap-2 bg-sheet/95 border border-rule px-3 py-1.5 rounded-btn text-xs text-ink shadow transition-opacity duration-200 ${
           isControlsVisible ? "opacity-100" : "opacity-0 pointer-events-none"
         }`}
       >
-        <span className="text-slate font-medium">Speed:</span>
-        {[0.5, 0.75, 1, 1.25, 1.5, 2].map((s) => (
-          <button
-            key={s}
-            type="button"
-            onClick={() => changeSpeed(s)}
-            className={`px-1.5 py-0.5 rounded text-xs ${
-              playbackSpeed === s ? "bg-ink text-sheet font-semibold" : "hover:bg-fog text-slate"
-            }`}
-          >
-            {s}x
-          </button>
-        ))}
-        <div className="w-[1px] h-3 bg-rule mx-1" />
+        {!isLocked && (
+          <>
+            {prevVideoIdx >= 0 && (
+              <button
+                type="button"
+                onClick={() => onNavigate?.(currentIndex - 1 - prevVideoIdx)}
+                className="p-1 hover:bg-fog rounded"
+                title="Previous video"
+              >
+                <SkipBack className="w-3.5 h-3.5" />
+              </button>
+            )}
+            {nextVideoOffset >= 0 && (
+              <button
+                type="button"
+                onClick={() => onNavigate?.(currentIndex + 1 + nextVideoOffset)}
+                className="p-1 hover:bg-fog rounded"
+                title="Next video"
+              >
+                <SkipForward className="w-3.5 h-3.5" />
+              </button>
+            )}
+            {[0.25, 0.5, 1, 1.5, 2, 3].map((s) => (
+              <button
+                key={s}
+                type="button"
+                onClick={() => changeSpeed(s)}
+                className={`px-1.5 py-0.5 rounded text-[11px] ${
+                  playbackSpeed === s ? "bg-ink text-sheet font-semibold" : "hover:bg-fog text-slate"
+                }`}
+              >
+                {s}x
+              </button>
+            ))}
+            <button
+              type="button"
+              onClick={() => setIsLooping((l) => !l)}
+              className={`px-1.5 py-0.5 rounded ${isLooping ? "bg-ink text-sheet" : "text-slate hover:bg-fog"}`}
+              title="Toggle loop"
+            >
+              <Repeat className="w-3.5 h-3.5" />
+            </button>
+            <select
+              aria-label="Video aspect ratio"
+              value={aspectMode}
+              onChange={(e) => setAspectMode(e.target.value)}
+              className="bg-fog border border-rule rounded px-1.5 py-0.5 text-[11px] outline-none"
+            >
+              <option value="fit">Fit</option>
+              <option value="fill">Fill</option>
+              <option value="16:9">16:9</option>
+              <option value="4:3">4:3</option>
+            </select>
+            {subtitleTracks.length > 0 && (
+              <div className="flex items-center gap-1">
+                <Subtitles className="w-3.5 h-3.5 text-slate" />
+                <select
+                  aria-label="Subtitle track"
+                  value={activeSubId}
+                  onChange={(e) => {
+                    const nextId = e.target.value;
+                    setActiveSubId(nextId);
+                    const tracks = videoRef.current?.textTracks;
+                    if (tracks) {
+                      for (let i = 0; i < tracks.length; i++) {
+                        tracks[i].mode = tracks[i].label === subtitleTracks.find((t) => t.id === nextId)?.name ? "showing" : "disabled";
+                      }
+                    }
+                  }}
+                  className="bg-fog border border-rule rounded px-1.5 py-0.5 text-[11px] outline-none"
+                >
+                  <option value="">Subtitles off</option>
+                  {subtitleTracks.map((tr) => (
+                    <option key={tr.id} value={tr.id}>
+                      {tr.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+            <button
+              type="button"
+              onClick={togglePip}
+              className="text-slate hover:text-ink hover:bg-fog px-2 py-0.5 rounded transition-colors"
+              title="Picture in Picture"
+            >
+              PiP
+            </button>
+          </>
+        )}
         <button
           type="button"
-          onClick={togglePip}
-          className="text-slate hover:text-ink hover:bg-fog px-2 py-0.5 rounded transition-colors"
-          title="Picture in Picture"
+          onClick={() => setIsLocked((k) => !k)}
+          className={`p-1 rounded ${isLocked ? "bg-marigold/20 text-marigold" : "text-slate hover:bg-fog"}`}
+          title={isLocked ? "Unlock controls" : "Lock controls"}
+          aria-label="Toggle lock controls"
         >
-          PiP
+          {isLocked ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
         </button>
       </div>
     </div>
@@ -984,13 +1516,17 @@ function VideoViewer({ file }) {
 }
 
 /**
- * 3. Audio Player: Compact player with title, scrubber, remembers volume.
+ * 3. Audio Player: Queue navigation, speed, shuffle/repeat, sleep timer, MediaSession.
  */
-function AudioViewer({ file }) {
+function AudioViewer({ file, items = [], currentIndex = -1, onNavigate }) {
   const audioRef = useRef(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
+  const [speed, setSpeed] = useState(1);
+  const [shuffle, setShuffle] = useState(false);
+  const [repeatMode, setRepeatMode] = useState("off"); // off | all | one
+  const [sleepMinutes, setSleepMinutes] = useState(0);
   const [volume, setVolume] = useState(() => {
     try {
       return parseFloat(localStorage.getItem("televault_audio_volume") || "0.8");
@@ -1003,18 +1539,69 @@ function AudioViewer({ file }) {
   const streamUrl = `/api/files/${file.id}/stream${token ? `?token=${encodeURIComponent(token)}` : ""}`;
 
   useEffect(() => {
-    if (audioRef.current) {
-      audioRef.current.volume = volume;
-    }
+    if (audioRef.current) audioRef.current.volume = volume;
   }, [volume]);
+
+  useEffect(() => {
+    if (audioRef.current) audioRef.current.playbackRate = speed;
+  }, [speed]);
+
+  useEffect(() => {
+    if (!sleepMinutes) return;
+    const t = setTimeout(() => {
+      audioRef.current?.pause();
+      setSleepMinutes(0);
+    }, sleepMinutes * 60 * 1000);
+    return () => clearTimeout(t);
+  }, [sleepMinutes]);
+
+  useEffect(() => {
+    if ("mediaSession" in navigator) {
+      try {
+        navigator.mediaSession.metadata = new MediaMetadata({ title: file.name, artist: "TeleVault" });
+        navigator.mediaSession.setActionHandler("play", () => audioRef.current?.play());
+        navigator.mediaSession.setActionHandler("pause", () => audioRef.current?.pause());
+      } catch {
+        // ignore
+      }
+    }
+  }, [file.name]);
+
+  const audioIndices = items
+    .map((it, idx) => (getFileCategory(it.mime_type, it.name) === "audio" ? idx : -1))
+    .filter((i) => i >= 0);
+
+  const playNextAudio = () => {
+    if (repeatMode === "one" && audioRef.current) {
+      audioRef.current.currentTime = 0;
+      audioRef.current.play();
+      return;
+    }
+    if (!audioIndices.length) return;
+    if (shuffle) {
+      const pick = audioIndices[Math.floor(Math.random() * audioIndices.length)];
+      onNavigate?.(pick);
+      return;
+    }
+    const posInQueue = audioIndices.indexOf(currentIndex);
+    if (posInQueue >= 0 && posInQueue + 1 < audioIndices.length) {
+      onNavigate?.(audioIndices[posInQueue + 1]);
+    } else if (repeatMode === "all") {
+      onNavigate?.(audioIndices[0]);
+    }
+  };
+
+  const playPrevAudio = () => {
+    const posInQueue = audioIndices.indexOf(currentIndex);
+    if (posInQueue > 0) {
+      onNavigate?.(audioIndices[posInQueue - 1]);
+    }
+  };
 
   const togglePlay = () => {
     if (!audioRef.current) return;
-    if (isPlaying) {
-      audioRef.current.pause();
-    } else {
-      audioRef.current.play();
-    }
+    if (isPlaying) audioRef.current.pause();
+    else audioRef.current.play();
   };
 
   const handleTimeUpdate = () => {
@@ -1027,9 +1614,7 @@ function AudioViewer({ file }) {
   const handleSeek = (e) => {
     const val = parseFloat(e.target.value);
     setCurrentTime(val);
-    if (audioRef.current) {
-      audioRef.current.currentTime = val;
-    }
+    if (audioRef.current) audioRef.current.currentTime = val;
   };
 
   const handleVolumeChange = (e) => {
@@ -1046,17 +1631,18 @@ function AudioViewer({ file }) {
   };
 
   return (
-    <div className="bg-sheet border border-rule rounded-panel p-6 w-full max-w-md shadow-lg text-ink">
+    <div className="bg-sheet border border-rule rounded-panel p-6 w-full max-w-md shadow-lg text-ink space-y-4">
       <audio
         ref={audioRef}
         src={streamUrl}
         onPlay={() => setIsPlaying(true)}
         onPause={() => setIsPlaying(false)}
+        onEnded={playNextAudio}
         onTimeUpdate={handleTimeUpdate}
         onLoadedMetadata={handleTimeUpdate}
       />
 
-      <div className="flex items-center gap-4 mb-4">
+      <div className="flex items-center gap-4">
         <div className="w-12 h-12 rounded bg-fog flex items-center justify-center shrink-0 border border-rule">
           <FileTypeIcon mimeType={file.mime_type} fileName={file.name} size={24} />
         </div>
@@ -1066,10 +1652,10 @@ function AudioViewer({ file }) {
         </div>
       </div>
 
-      {/* Scrubber */}
-      <div className="space-y-1 mb-4">
+      <div className="space-y-1">
         <input
           type="range"
+          aria-label="Audio seek bar"
           min={0}
           max={duration || 100}
           step={0.1}
@@ -1083,30 +1669,101 @@ function AudioViewer({ file }) {
         </div>
       </div>
 
-      {/* Controls */}
-      <div className="flex items-center justify-between">
-        <div className="flex items-center gap-2">
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setShuffle((s) => !s)}
+            className={`p-1.5 rounded ${shuffle ? "bg-ink text-sheet" : "text-slate hover:bg-fog"}`}
+            title="Shuffle queue"
+          >
+            <Shuffle className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={playPrevAudio}
+            disabled={audioIndices.indexOf(currentIndex) <= 0}
+            className="p-1.5 rounded text-ink hover:bg-fog disabled:opacity-40"
+            title="Previous track"
+          >
+            <SkipBack className="w-4 h-4" />
+          </button>
           <button
             type="button"
             onClick={togglePlay}
+            aria-label={isPlaying ? "Pause audio" : "Play audio"}
             className="w-10 h-10 rounded-full bg-ink text-sheet flex items-center justify-center hover:opacity-90 transition-opacity"
           >
             {isPlaying ? <Pause className="w-5 h-5" /> : <Play className="w-5 h-5 ml-0.5" />}
           </button>
+          <button
+            type="button"
+            onClick={playNextAudio}
+            disabled={audioIndices.length <= 1 && repeatMode === "off"}
+            className="p-1.5 rounded text-ink hover:bg-fog disabled:opacity-40"
+            title="Next track"
+          >
+            <SkipForward className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              setRepeatMode((r) => (r === "off" ? "all" : r === "all" ? "one" : "off"))
+            }
+            className={`px-1.5 py-1 rounded text-[11px] flex items-center gap-0.5 ${
+              repeatMode !== "off" ? "bg-ink text-sheet" : "text-slate hover:bg-fog"
+            }`}
+            title={`Repeat: ${repeatMode}`}
+          >
+            <Repeat className="w-3.5 h-3.5" />
+            {repeatMode === "one" && <span>1</span>}
+          </button>
         </div>
 
-        {/* Volume */}
         <div className="flex items-center gap-2 text-slate">
           {volume === 0 ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
           <input
             type="range"
+            aria-label="Audio volume"
             min={0}
             max={1}
             step={0.05}
             value={volume}
             onChange={handleVolumeChange}
-            className="w-20 h-1 bg-fog rounded-lg appearance-none cursor-pointer accent-slate"
+            className="w-16 h-1 bg-fog rounded-lg appearance-none cursor-pointer accent-slate"
           />
+        </div>
+      </div>
+
+      {/* Speed & Sleep Timer */}
+      <div className="pt-2 border-t border-rule flex items-center justify-between text-xs text-slate">
+        <div className="flex items-center gap-1">
+          {[0.75, 1, 1.25, 1.5, 2].map((s) => (
+            <button
+              key={s}
+              type="button"
+              onClick={() => setSpeed(s)}
+              className={`px-1.5 py-0.5 rounded text-[11px] ${
+                speed === s ? "bg-ink text-sheet font-semibold" : "hover:bg-fog"
+              }`}
+            >
+              {s}x
+            </button>
+          ))}
+        </div>
+        <div className="flex items-center gap-1">
+          <Clock className="w-3.5 h-3.5" />
+          <select
+            aria-label="Audio sleep timer"
+            value={sleepMinutes}
+            onChange={(e) => setSleepMinutes(Number(e.target.value))}
+            className="bg-fog border border-rule rounded px-1.5 py-0.5 text-[11px] text-ink outline-none"
+          >
+            <option value={0}>Sleep off</option>
+            <option value={15}>15 min</option>
+            <option value={30}>30 min</option>
+            <option value={60}>60 min</option>
+          </select>
         </div>
       </div>
     </div>

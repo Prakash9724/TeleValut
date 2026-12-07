@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import List, Optional
+from typing import Dict, List, Optional
 from pydantic import BaseModel
 
 
@@ -8,6 +8,8 @@ class FileListItem(BaseModel):
     name: str
     size: int
     mime_type: str
+    category: str = "other"
+    subtype: str = "other"
     folder_id: Optional[str] = None
     is_encrypted: bool = False
     width: Optional[int] = None
@@ -34,6 +36,9 @@ class FileListItem(BaseModel):
     created_at: datetime
     updated_at: Optional[datetime] = None
     deleted_at: Optional[datetime] = None
+    folder_path: Optional[str] = None
+    is_shared: bool = False
+    parts_count: Optional[int] = None
 
     class Config:
         from_attributes = True
@@ -56,6 +61,10 @@ class FileUpdate(BaseModel):
 
 class FileListResponse(BaseModel):
     files: List[FileListItem]
+    total: int
+    next_cursor: Optional[str] = None
+    has_more: bool = False
+    subtype_counts: Optional[Dict[str, int]] = None
     total: int
     next_cursor: Optional[str] = None
     has_more: bool = False

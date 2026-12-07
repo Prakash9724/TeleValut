@@ -1,11 +1,12 @@
 from typing import List, Optional
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel
 from app.models.user import User
 from app.routers.auth import get_current_user
 from app.services.thumbnail_worker import (
     enqueue_thumbnails_batch,
     get_thumbnail_status_counts,
+    get_video_backfill_dry_run,
     retry_all_failed_thumbnails,
     run_backfill_job,
 )
@@ -50,10 +51,17 @@ async def retry_failed(current_user: User = Depends(get_current_user)):
 
 
 @router.post("/backfill")
-async def backfill(current_user: User = Depends(get_current_user)):
-    """Enqueues all pending/missing files for the current user."""
-    await run_backfill_job(current_user.id)
+async def backfill(
+    dry_run: bool = Query(False),
+    videos_only: bool = Query(False),
+    current_user: User = Depends(get_current_user),
+):
+    """Enqueues all pending/missing files for the current user (or returns dry-run video count)."""
+    if dry_run:
+        return get_video_backfill_dry_run(current_user.id)
+    res = await run_backfill_job(current_user.id, videos_only=videos_only)
     return {
         "message": "Thumbnail backfill started",
+        "queued": res.get("queued", 0),
         "status": get_thumbnail_status_counts()
     }

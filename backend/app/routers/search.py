@@ -7,38 +7,54 @@ from app.dependencies import get_current_user
 from app.models.file import File as FileModel
 from app.models.folder import Folder
 from app.models.user import User
+from app.services.classifier import CATEGORIES, classify
 
 router = APIRouter(tags=["search"])
 
-IMAGE_EXTS = {"jpg", "jpeg", "png", "gif", "webp", "svg", "bmp", "ico", "heic", "avif"}
-VIDEO_EXTS = {"mp4", "webm", "mov", "avi", "mkv", "flv", "wmv", "m4v"}
-AUDIO_EXTS = {"mp3", "wav", "ogg", "flac", "aac", "m4a", "wma", "opus"}
-DOC_EXTS = {"pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "csv", "rtf", "json", "xml"}
-ARCHIVE_EXTS = {"zip", "rar", "7z", "tar", "gz", "bz2", "xz"}
+_SEARCH_CATEGORY_ALIASES: Dict[str, str] = {
+    "all": "all",
+    "folders": "folders",
+    "folder": "folders",
+    "photo": "photo",
+    "photos": "photo",
+    "image": "photo",
+    "images": "photo",
+    "video": "video",
+    "videos": "video",
+    "audio": "audio",
+    "doc": "document",
+    "docs": "document",
+    "document": "document",
+    "documents": "document",
+    "archive": "archive",
+    "archives": "archive",
+    "other": "other",
+}
+
+_CANONICAL_TO_LEGACY_STATS: Dict[str, str] = {
+    "photo": "images",
+    "video": "videos",
+    "audio": "audio",
+    "document": "documents",
+    "archive": "archives",
+    "other": "other",
+}
+
+
+def normalize_search_filter(raw: Optional[str]) -> str:
+    """Normalize a legacy or canonical type/category query parameter."""
+    key = (raw or "all").strip().lower()
+    if key in _SEARCH_CATEGORY_ALIASES:
+        return _SEARCH_CATEGORY_ALIASES[key]
+    if key in CATEGORIES:
+        return key
+    return "all"
 
 
 def categorize_file_type(mime_type: Optional[str], name: Optional[str]) -> str:
-    mime = (mime_type or "").lower()
-    ext = (name or "").rsplit(".", 1)[-1].lower() if "." in (name or "") else ""
-
-    if mime.startswith("image/") or ext in IMAGE_EXTS:
-        return "images"
-    if mime.startswith("video/") or ext in VIDEO_EXTS:
-        return "videos"
-    if mime.startswith("audio/") or ext in AUDIO_EXTS:
-        return "audio"
-    if (
-        mime.startswith("application/pdf")
-        or mime.startswith("text/")
-        or "document" in mime
-        or "spreadsheet" in mime
-        or "presentation" in mime
-        or ext in DOC_EXTS
-    ):
-        return "documents"
-    if "zip" in mime or "tar" in mime or "rar" in mime or "7z" in mime or "compressed" in mime or ext in ARCHIVE_EXTS:
-        return "archives"
-    return "other"
+    """Return legacy plural category key backed by the canonical classifier."""
+    cat, _ = classify(mime=mime_type, filename=name)
+    return _CANONICAL_TO_LEGACY_STATS.get(cat, "other")
 
 
 def _parse_iso_dt(value: Optional[str], end_of_day: bool = False) -> Optional[datetime]:
@@ -109,6 +125,8 @@ def _build_folder_path(folder_id: Optional[str], folder_by_id: Dict[str, Folder]
 def search_drive(
     q: str = Query("", max_length=200),
     type: Optional[str] = Query(None),
+    category: Optional[str] = Query(None),
+    subtype: Optional[str] = Query(None),
     date_from: Optional[str] = Query(None, alias="from"),
     date_to: Optional[str] = Query(None, alias="to"),
     min_size: Optional[int] = Query(None, ge=0),
@@ -122,7 +140,8 @@ def search_drive(
     """Global and subtree search across user's non-locked, non-trashed files and folders."""
     q_clean = (q or "").strip()
     q_lower = q_clean.lower()
-    type_filter = (type or "all").strip().lower()
+    cat_filter = normalize_search_filter(category if category is not None else type)
+    subtype_filter = subtype.strip().lower() if subtype and subtype.strip() and subtype.strip().lower() != "all" else None
     dt_from = _parse_iso_dt(date_from, end_of_day=False)
     dt_to = _parse_iso_dt(date_to, end_of_day=True)
 
@@ -145,7 +164,8 @@ def search_drive(
 
     matched_folders: List[Dict[str, Any]] = []
     include_folders = (
-        type_filter in ("all", "folders")
+        cat_filter in ("all", "folders")
+        and subtype_filter is None
         and min_size is None
         and max_size is None
     )
@@ -175,7 +195,7 @@ def search_drive(
         matched_folders.sort(key=lambda item: item["name"].lower())
 
     matched_files: List[Dict[str, Any]] = []
-    if type_filter != "folders":
+    if cat_filter != "folders":
         query = db.query(FileModel).filter(
             FileModel.user_id == current_user.id,
             FileModel.deleted_at == None,
@@ -189,6 +209,10 @@ def search_drive(
             query = query.filter(FileModel.size >= min_size)
         if max_size is not None:
             query = query.filter(FileModel.size <= max_size)
+        if cat_filter not in ("all", "folders"):
+            query = query.filter(FileModel.category == cat_filter)
+        if subtype_filter is not None:
+            query = query.filter(FileModel.subtype == subtype_filter)
 
         candidates = query.order_by(FileModel.updated_at.desc()).all()
         for f in candidates:
@@ -197,16 +221,16 @@ def search_drive(
                 continue
             if dt_to and created and created > dt_to:
                 continue
-            cat = categorize_file_type(f.mime_type, f.name)
-            if type_filter != "all" and cat != type_filter:
-                continue
+            f_cat = f.category or classify(mime=f.mime_type, filename=f.name)[0]
+            f_sub = f.subtype or classify(mime=f.mime_type, filename=f.name)[1]
             matched_files.append({
                 "id": f.id,
                 "name": f.name,
                 "is_folder": False,
                 "size": f.size,
                 "mime_type": f.mime_type,
-                "category": cat,
+                "category": f_cat,
+                "subtype": f_sub,
                 "folder_id": f.folder_id,
                 "folder_path": _build_folder_path(f.folder_id, folder_by_id),
                 "sha256": f.sha256,

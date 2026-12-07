@@ -45,7 +45,7 @@ export default function Search() {
   const [undoToast, setUndoToast] = useState(null);
 
   // Load files from server search API or client-side fallback
-  const loadData = useCallback(async () => {
+  const loadData = useCallback(async (signal) => {
     setIsLoading(true);
     setError(null);
     try {
@@ -53,16 +53,18 @@ export default function Search() {
         const [searchRes, foldersRes] = await Promise.all([
           searchApi.search({
             q: activeFilters.query,
-            type: activeFilters.type,
+            category: activeFilters.type,
             from: activeFilters.dateFrom,
             to: activeFilters.dateTo,
             minSize: activeFilters.minSize,
             maxSize: activeFilters.maxSize,
             folderId: activeFilters.folderId,
             limit: 200,
+            signal,
           }),
           driveApi.getFolders().catch(() => []),
         ]);
+        if (signal?.aborted) return;
         setAllFiles(searchRes.results || searchRes.files || []);
         setFolders(Array.isArray(foldersRes) ? foldersRes : foldersRes.folders || []);
         return;
@@ -72,23 +74,28 @@ export default function Search() {
       const [filesRes, foldersRes] = await Promise.all([
         fetch("/api/files?limit=500", {
           headers: token ? { Authorization: `Bearer ${token}` } : {},
+          signal,
         }),
         driveApi.getFolders(),
       ]);
 
+      if (signal?.aborted) return;
       if (!filesRes.ok) throw new Error("Failed to load files");
       const filesData = await filesRes.json();
       setAllFiles(filesData.files || []);
       setFolders(Array.isArray(foldersRes) ? foldersRes : foldersRes.folders || []);
     } catch (err) {
+      if (err?.name === "AbortError") return;
       setError(err.message || "Failed to search");
     } finally {
-      setIsLoading(false);
+      if (!signal?.aborted) setIsLoading(false);
     }
   }, [activeFilters]);
 
   useEffect(() => {
-    loadData();
+    const controller = new AbortController();
+    loadData(controller.signal);
+    return () => controller.abort();
   }, [loadData]);
 
   // Apply filters to files (server handles filtering when ENABLE_SERVER_SEARCH is true)
@@ -225,13 +232,13 @@ export default function Search() {
             onChange={(e) => updateFilter("type", e.target.value)}
             className="bg-fog border border-rule rounded-btn px-2 py-1 text-xs text-ink focus:outline-none"
           >
-            <option value="all">All Types</option>
-            <option value="image">Images</option>
+            <option value="all">All Categories</option>
+            <option value="photo">Photos</option>
             <option value="video">Videos</option>
             <option value="audio">Audio</option>
             <option value="document">Documents</option>
             <option value="archive">Archives</option>
-            <option value="code">Code / Text</option>
+            <option value="other">Other</option>
           </select>
 
           {/* Location Folder Selector */}

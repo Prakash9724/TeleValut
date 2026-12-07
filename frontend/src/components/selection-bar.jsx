@@ -1,13 +1,16 @@
 import React, { useEffect, useState } from "react";
-import { X, Download, Trash2, FolderInput, CheckSquare } from "lucide-react";
+import { X, Download, Trash2, FolderInput, CheckSquare, Share2, Star } from "lucide-react";
 import { useSelectedCount, selectionStore } from "../lib/selection-store";
 import { m, AnimatePresence, getSelectionBarTransition } from "../lib/motion";
 
 export function SelectionBar({
   allItems = [],
   onDownload,
+  onShare,
+  onFavorite,
   onMove,
   onDelete,
+  disabled = false,
 }) {
   const count = useSelectedCount();
   const [isMobile, setIsMobile] = useState(
@@ -76,11 +79,38 @@ export function SelectionBar({
               </button>
             )}
 
+            {onShare && (
+              <button
+                type="button"
+                disabled={disabled}
+                onClick={onShare}
+                className="px-2.5 py-1 text-slate hover:text-ink hover:bg-fog rounded flex items-center gap-1.5 disabled:opacity-40"
+                title="Share selected"
+              >
+                <Share2 className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Share</span>
+              </button>
+            )}
+
+            {onFavorite && (
+              <button
+                type="button"
+                disabled={disabled}
+                onClick={onFavorite}
+                className="px-2.5 py-1 text-slate hover:text-ink hover:bg-fog rounded flex items-center gap-1.5 disabled:opacity-40"
+                title="Favorite selected"
+              >
+                <Star className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Favorite</span>
+              </button>
+            )}
+
             {onMove && (
               <button
                 type="button"
+                disabled={disabled}
                 onClick={onMove}
-                className="px-2.5 py-1 text-slate hover:text-ink hover:bg-fog rounded flex items-center gap-1.5"
+                className="px-2.5 py-1 text-slate hover:text-ink hover:bg-fog rounded flex items-center gap-1.5 disabled:opacity-40"
                 title="Move selected"
               >
                 <FolderInput className="w-3.5 h-3.5" />
@@ -91,8 +121,9 @@ export function SelectionBar({
             {onDelete && (
               <button
                 type="button"
+                disabled={disabled}
                 onClick={onDelete}
-                className="px-2.5 py-1 text-fault hover:bg-fault/10 rounded flex items-center gap-1.5 font-medium"
+                className="px-2.5 py-1 text-fault hover:bg-fault/10 rounded flex items-center gap-1.5 font-medium disabled:opacity-40"
                 title="Delete selected (Del)"
               >
                 <Trash2 className="w-3.5 h-3.5" />

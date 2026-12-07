@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback } from "react";
-import { Loader2, RefreshCw } from "lucide-react";
+import { Loader2, RefreshCw, Video as VideoIcon } from "lucide-react";
 import { getBlurHashDataUrl } from "../lib/blurhash-canvas";
 import { imageLoaderQueue } from "../lib/image-loader";
 import { networkQuality } from "../lib/network-quality";
@@ -202,7 +202,27 @@ export function OptimizedImage({
     e?.stopPropagation?.();
     setStatus("loading");
     setRetryAttempt((prev) => prev + 1);
-  }, []);
+    const token = getToken();
+    if (token && id) {
+      fetch("/api/thumbnails/prioritize", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ file_ids: [id], priority: 1 }),
+      }).catch(() => {});
+    }
+  }, [id]);
+
+  const isVideoFile =
+    actualFile?.category === "video" ||
+    (actualFile?.mime_type || "").toLowerCase().startsWith("video/");
+  const durSec = actualFile?.duration_seconds;
+  const durationBadge =
+    typeof durSec === "number" && durSec > 0
+      ? `${Math.floor(durSec / 60)}:${String(Math.floor(durSec % 60)).padStart(2, "0")}`
+      : null;
 
   return (
     <div
@@ -245,24 +265,37 @@ export function OptimizedImage({
         />
       )}
 
-      {/* Pending State (HTTP 202): quiet indicator over dominant color or LQIP */}
+      {/* Pending State (HTTP 202): quiet indicator (with video glyph & duration when video) */}
       {status === "pending" && !lqipDataUrl && (
         <div className="absolute inset-0 flex flex-col items-center justify-center p-2 bg-fog/70 backdrop-blur-[1px] text-slate text-center pointer-events-none">
-          <Loader2 className="w-4 h-4 animate-spin text-slate/70 mb-1" />
+          {isVideoFile ? (
+            <VideoIcon className="w-5 h-5 text-slate/80 mb-1" />
+          ) : (
+            <Loader2 className="w-4 h-4 animate-spin text-slate/70 mb-1" />
+          )}
           <span className="text-[10px] font-medium text-slate">
-            Preparing preview...
+            {isVideoFile && durationBadge ? durationBadge : "Preparing preview..."}
           </span>
         </div>
       )}
 
-      {/* Failed State: FileTypeIcon + Single "Retry" button (using span to prevent invalid nested buttons) */}
+      {/* Failed State (HTTP 204): Video/FileTypeIcon + Single "Retry" button (stops loops) */}
       {status === "failed" && (
         <div className="absolute inset-0 flex flex-col items-center justify-center p-2 bg-fog/80 text-slate">
-          <FileTypeIcon
-            mimeType={actualFile?.mime_type}
-            isFolder={false}
-            className="w-6 h-6 mb-1 text-slate/60"
-          />
+          {isVideoFile ? (
+            <div className="flex flex-col items-center gap-0.5 mb-1">
+              <VideoIcon className="w-6 h-6 text-slate/70" />
+              {durationBadge && (
+                <span className="text-[10px] font-mono text-slate/80">{durationBadge}</span>
+              )}
+            </div>
+          ) : (
+            <FileTypeIcon
+              mimeType={actualFile?.mime_type}
+              isFolder={false}
+              className="w-6 h-6 mb-1 text-slate/60"
+            />
+          )}
           <span
             role="button"
             tabIndex={0}

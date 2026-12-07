@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="tv_ink">#0F172A</color>
+    <color name="tv_fog">#F8FAFC</color>
+    <color name="tv_sheet">#FFFFFF</color>
+</resources>

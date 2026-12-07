@@ -11,6 +11,8 @@ import { PerfOverlay } from "./components/perf-overlay";
 const Login = lazy(() => import("./pages/Login"));
 const Drive = lazy(() => import("./pages/Drive"));
 const Photos = lazy(() => import("./pages/Photos"));
+const Documents = lazy(() => import("./pages/Documents"));
+const Sync = lazy(() => import("./pages/Sync"));
 const Uploads = lazy(() => import("./pages/Uploads"));
 const Search = lazy(() => import("./pages/Search"));
 const Recent = lazy(() => import("./pages/Recent"));
@@ -81,6 +83,30 @@ export default function App() {
                 element={
                   <ProtectedRoute>
                     <Photos />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/documents"
+                element={
+                  <ProtectedRoute>
+                    <Documents />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/sync"
+                element={
+                  <ProtectedRoute>
+                    <Sync />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/sync/runs/:runId"
+                element={
+                  <ProtectedRoute>
+                    <Sync />
                   </ProtectedRoute>
                 }
               />

@@ -8,7 +8,8 @@ from app.dependencies import get_current_user
 from app.models.file import File as FileModel
 from app.models.folder import Folder
 from app.models.user import User
-from app.routers.search import _as_utc, categorize_file_type
+from app.routers.search import _CANONICAL_TO_LEGACY_STATS, _as_utc
+from app.services.classifier import classify
 
 router = APIRouter(prefix="/stats", tags=["stats"])
 
@@ -58,7 +59,12 @@ def get_storage_stats(
     for f in files:
         size = int(f.size or 0)
         total_bytes += size
-        cat = categorize_file_type(f.mime_type, f.name)
+        canon_cat = (
+            f.category
+            if (f.category and not (f.category == "other" and (f.subtype or "other") == "other"))
+            else classify(mime=f.mime_type, filename=f.name)[0]
+        )
+        cat = _CANONICAL_TO_LEGACY_STATS.get(canon_cat, "other")
         categories[cat]["bytes"] += size
         categories[cat]["count"] += 1
 

@@ -7,13 +7,16 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
     UniqueConstraint,
+    event,
 )
 from sqlalchemy.orm import relationship
 from app.database import Base
+from app.services.classifier import classify
 
 
 class File(Base):
@@ -25,6 +28,8 @@ class File(Base):
     name = Column(String(255), nullable=False)
     size = Column(BigInteger, nullable=False)
     mime_type = Column(String(128), default="application/octet-stream", nullable=False)
+    category = Column(String(32), default="other", nullable=False, index=True)
+    subtype = Column(String(32), default="other", nullable=False, index=True)
     sha256 = Column(String(64), index=True, nullable=True)
     tg_message_id = Column(BigInteger, nullable=False)
     tg_channel_id = Column(BigInteger, nullable=False)
@@ -77,4 +82,20 @@ class File(Base):
 
     __table_args__ = (
         UniqueConstraint("tg_channel_id", "tg_message_id", name="uq_files_channel_message"),
+        Index("ix_files_user_cat_deleted_locked", "user_id", "category", "deleted_at", "is_locked"),
     )
+
+
+@event.listens_for(File, "before_insert")
+def _auto_classify_file_before_insert(mapper, connection, target):
+    """Ensure every inserted File row carries canonical category/subtype unless locked."""
+    if getattr(target, "is_locked", False):
+        if not target.category:
+            target.category = "other"
+        if not target.subtype:
+            target.subtype = "other"
+        return
+    if not target.category or (target.category == "other" and (target.subtype or "other") == "other"):
+        cat, sub = classify(mime=target.mime_type, filename=target.name)
+        target.category = cat
+        target.subtype = sub

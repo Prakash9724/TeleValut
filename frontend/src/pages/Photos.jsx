@@ -24,6 +24,7 @@ import {
   X,
   SlidersHorizontal,
   Upload,
+  AlertCircle,
 } from "lucide-react";
 import { AppShell } from "../components/app-shell";
 import {
@@ -115,9 +116,11 @@ export default function Photos() {
   // Density: "comfortable" | "compact" | "month"
   const [density, setDensity] = useState(initialPrefs.photosDensity || "comfortable");
 
-  // Filters
-  const [mediaFilter, setMediaFilter] = useState("all"); // "all" | "photos" | "videos" | "favorites"
+  // Filters ("all" | "photo" | "video" | "favorites")
+  const [mediaFilter, setMediaFilter] = useState("all");
   const [selectedYear, setSelectedYear] = useState("all");
+  const tabScrollPositionsRef = useRef({});
+  const pendingScrollRestoreTabRef = useRef(null);
 
   // View popover state
   const [isViewPopoverOpen, setIsViewPopoverOpen] = useState(false);
@@ -220,15 +223,19 @@ export default function Photos() {
   const {
     data: photosData,
     isLoading,
+    isError,
+    error: photosError,
     refetch: refetchPhotos,
   } = useQuery({
     queryKey: ["photos", mediaFilter, selectedYear],
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       perf.mark("photos-fetch-start");
       const res = await driveApi.getPhotos({
         limit: 200,
-        mediaType: mediaFilter === "favorites" ? "all" : mediaFilter,
+        category: mediaFilter === "favorites" ? "all" : mediaFilter,
+        favorites: mediaFilter === "favorites",
         year: selectedYear !== "all" ? parseInt(selectedYear, 10) : undefined,
+        signal,
       });
       requestAnimationFrame(() => {
         perf.measure("photos-fetch", "photos-fetch-start");
@@ -238,21 +245,33 @@ export default function Photos() {
     staleTime: 30 * 1000,
   });
 
+  const { data: countsData } = useQuery({
+    queryKey: ["photos", "category-counts"],
+    queryFn: ({ signal }) => driveApi.getCategoryCounts(null, { signal }),
+    staleTime: 30 * 1000,
+  });
+
   const allFiles = useMemo(() => photosData?.files || [], [photosData]);
 
   // Live updates when media upload finishes or import indexes items
   useEffect(() => {
     const handleUploaded = (e) => {
       const file = e.detail?.file;
-      const isMedia = file?.mime_type?.startsWith("image/") || file?.mime_type?.startsWith("video/");
+      const isMedia =
+        file?.category === "photo" ||
+        file?.category === "video" ||
+        file?.mime_type?.startsWith("image/") ||
+        file?.mime_type?.startsWith("video/");
       if (isMedia) {
         refetchPhotos();
+        queryClient.invalidateQueries({ queryKey: ["photos", "category-counts"] });
       }
     };
 
     window.addEventListener("tv:file-uploaded", handleUploaded);
     const unsubStorage = eventSourceStore.subscribe("storage.changed", () => {
       refetchPhotos();
+      queryClient.invalidateQueries({ queryKey: ["photos", "category-counts"] });
     });
 
     return () => {
@@ -260,6 +279,19 @@ export default function Photos() {
       unsubStorage();
     };
   }, [refetchPhotos]);
+
+  const handleSelectMediaFilter = useCallback(
+    (nextFilter) => {
+      if (nextFilter === mediaFilter) return;
+      const el = scrollContainerRef.current;
+      if (el) {
+        tabScrollPositionsRef.current[mediaFilter] = el.scrollTop;
+      }
+      pendingScrollRestoreTabRef.current = nextFilter;
+      setMediaFilter(nextFilter);
+    },
+    [mediaFilter]
+  );
 
   // 2. Fetch "On This Day" Items (photos from same month & day in previous years)
   const { data: onThisDayData } = useQuery({
@@ -283,15 +315,19 @@ export default function Photos() {
     }
   };
 
-  // Filter items by media type and favorites
-  const filteredFiles = useMemo(() => {
-    let list = allFiles;
-    if (mediaFilter === "favorites") {
-      const favIds = favoritesStore.getIds();
-      list = list.filter((f) => favIds.has(f.id));
-    }
-    return list;
-  }, [allFiles, mediaFilter]);
+  // Server handles category & favorites filtering
+  const filteredFiles = allFiles;
+
+  useEffect(() => {
+    if (isLoading || pendingScrollRestoreTabRef.current !== mediaFilter) return;
+    const savedTop = tabScrollPositionsRef.current[mediaFilter] ?? 0;
+    pendingScrollRestoreTabRef.current = null;
+    requestAnimationFrame(() => {
+      if (scrollContainerRef.current) {
+        scrollContainerRef.current.scrollTop = savedTop;
+      }
+    });
+  }, [mediaFilter, isLoading, allFiles.length]);
 
   // Available years for Year Picker
   const availableYears = useMemo(() => {
@@ -708,8 +744,8 @@ export default function Photos() {
             <div className="hidden sm:flex items-center border border-rule rounded-btn p-0.5 bg-fog text-xs font-medium shrink-0 relative">
               <button
                 type="button"
-                onClick={() => setMediaFilter("all")}
-                className={`relative px-2.5 py-1 rounded transition-colors ${
+                onClick={() => handleSelectMediaFilter("all")}
+                className={`relative px-2.5 py-1 rounded transition-colors flex items-center gap-1 ${
                   mediaFilter === "all" ? "text-ink font-semibold" : "text-slate hover:text-ink"
                 }`}
               >
@@ -721,15 +757,20 @@ export default function Photos() {
                   />
                 )}
                 <span className="relative z-10">All</span>
+                {typeof countsData?.media_total === "number" && (
+                  <span className="relative z-10 text-[10px] text-slate tabular-nums">
+                    {countsData.media_total.toLocaleString()}
+                  </span>
+                )}
               </button>
               <button
                 type="button"
-                onClick={() => setMediaFilter("photos")}
-                className={`relative px-2.5 py-1 rounded transition-colors ${
-                  mediaFilter === "photos" ? "text-ink font-semibold" : "text-slate hover:text-ink"
+                onClick={() => handleSelectMediaFilter("photo")}
+                className={`relative px-2.5 py-1 rounded transition-colors flex items-center gap-1 ${
+                  mediaFilter === "photo" ? "text-ink font-semibold" : "text-slate hover:text-ink"
                 }`}
               >
-                {mediaFilter === "photos" && (
+                {mediaFilter === "photo" && (
                   <m.div
                     layoutId="photos-filter-pill"
                     className="absolute inset-0 bg-sheet shadow-xs rounded"
@@ -737,15 +778,20 @@ export default function Photos() {
                   />
                 )}
                 <span className="relative z-10">Photos</span>
+                {typeof countsData?.counts?.photo === "number" && (
+                  <span className="relative z-10 text-[10px] text-slate tabular-nums">
+                    {countsData.counts.photo.toLocaleString()}
+                  </span>
+                )}
               </button>
               <button
                 type="button"
-                onClick={() => setMediaFilter("videos")}
-                className={`relative px-2.5 py-1 rounded transition-colors ${
-                  mediaFilter === "videos" ? "text-ink font-semibold" : "text-slate hover:text-ink"
+                onClick={() => handleSelectMediaFilter("video")}
+                className={`relative px-2.5 py-1 rounded transition-colors flex items-center gap-1 ${
+                  mediaFilter === "video" ? "text-ink font-semibold" : "text-slate hover:text-ink"
                 }`}
               >
-                {mediaFilter === "videos" && (
+                {mediaFilter === "video" && (
                   <m.div
                     layoutId="photos-filter-pill"
                     className="absolute inset-0 bg-sheet shadow-xs rounded"
@@ -753,10 +799,15 @@ export default function Photos() {
                   />
                 )}
                 <span className="relative z-10">Videos</span>
+                {typeof countsData?.counts?.video === "number" && (
+                  <span className="relative z-10 text-[10px] text-slate tabular-nums">
+                    {countsData.counts.video.toLocaleString()}
+                  </span>
+                )}
               </button>
               <button
                 type="button"
-                onClick={() => setMediaFilter("favorites")}
+                onClick={() => handleSelectMediaFilter("favorites")}
                 className={`relative px-2.5 py-1 rounded transition-colors flex items-center gap-1 ${
                   mediaFilter === "favorites" ? "text-ink font-semibold" : "text-slate hover:text-ink"
                 }`}
@@ -777,12 +828,18 @@ export default function Photos() {
             <div className="sm:hidden flex items-center">
               <select
                 value={mediaFilter}
-                onChange={(e) => setMediaFilter(e.target.value)}
+                onChange={(e) => handleSelectMediaFilter(e.target.value)}
                 className="bg-fog border border-rule rounded-btn px-2 py-1 text-xs text-ink outline-none"
               >
-                <option value="all">All Media</option>
-                <option value="photos">Photos</option>
-                <option value="videos">Videos</option>
+                <option value="all">
+                  All Media{typeof countsData?.media_total === "number" ? ` (${countsData.media_total.toLocaleString()})` : ""}
+                </option>
+                <option value="photo">
+                  Photos{typeof countsData?.counts?.photo === "number" ? ` (${countsData.counts.photo.toLocaleString()})` : ""}
+                </option>
+                <option value="video">
+                  Videos{typeof countsData?.counts?.video === "number" ? ` (${countsData.counts.video.toLocaleString()})` : ""}
+                </option>
                 <option value="favorites">Favorites</option>
               </select>
             </div>
@@ -1027,8 +1084,28 @@ export default function Photos() {
               </div>
             )}
 
+            {/* Error State */}
+            {!isLoading && isError && timelineData.groups.length === 0 && (
+              <div className="h-full min-h-[360px] flex flex-col items-center justify-center p-8 text-center">
+                <div className="w-12 h-12 rounded-full bg-fault/10 flex items-center justify-center mb-3">
+                  <AlertCircle className="w-6 h-6 text-fault" />
+                </div>
+                <h3 className="text-sm font-semibold text-ink mb-1">Couldn't load media</h3>
+                <p className="text-xs text-slate max-w-sm mb-4">
+                  {photosError?.message || "Please check your connection and try again."}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => refetchPhotos()}
+                  className="px-3.5 py-2 bg-ink text-sheet text-xs font-medium rounded-btn hover:opacity-90 transition-opacity"
+                >
+                  Try again
+                </button>
+              </div>
+            )}
+
             {/* Step 6: Empty State with Drag-and-Drop and Upload Photos Button */}
-            {!isLoading && timelineData.groups.length === 0 && (
+            {!isLoading && !isError && timelineData.groups.length === 0 && (
               <div
                 onDragOver={(e) => {
                   e.preventDefault();
@@ -1051,18 +1128,32 @@ export default function Photos() {
                 <div className="w-12 h-12 rounded-full bg-fog flex items-center justify-center mb-3">
                   <ImageIcon className="w-6 h-6 text-slate" />
                 </div>
-                <h3 className="text-sm font-semibold text-ink mb-1">No photos yet</h3>
+                <h3 className="text-sm font-semibold text-ink mb-1">
+                  {mediaFilter === "video"
+                    ? "No videos yet"
+                    : mediaFilter === "favorites"
+                      ? "No favorite photos or videos"
+                      : "No photos yet"}
+                </h3>
                 <p className="text-xs text-slate max-w-sm mb-4">
-                  Upload images or videos to build your chronological timeline gallery.
+                  {mediaFilter === "video"
+                    ? "Videos (MP4, MOV, MKV, or Telegram video notes) will appear here."
+                    : mediaFilter === "favorites"
+                      ? "Star any photo or video to find it quickly here."
+                      : mediaFilter === "photo"
+                        ? "Images (JPG, PNG, HEIC, GIF, RAW) will appear here."
+                        : "Upload images or videos to build your chronological timeline gallery."}
                 </p>
-                <button
-                  type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  className="flex items-center gap-2 px-3.5 py-2 bg-ink text-sheet text-xs font-medium rounded-btn hover:opacity-90 transition-opacity"
-                >
-                  <Upload className="w-3.5 h-3.5" />
-                  <span>Upload photos</span>
-                </button>
+                {mediaFilter !== "favorites" && (
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className="flex items-center gap-2 px-3.5 py-2 bg-ink text-sheet text-xs font-medium rounded-btn hover:opacity-90 transition-opacity"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>{mediaFilter === "video" ? "Upload videos" : "Upload photos"}</span>
+                  </button>
+                )}
               </div>
             )}
 
@@ -1349,8 +1440,11 @@ function PhotoTile({
   tileRef,
 }) {
   const isSelected = useIsItemSelected(item.id);
-  const isVideo = item.mime_type?.startsWith("video/");
-  const isFav = favoritesStore.isFavorite(item.id);
+  const subtype = (item.subtype || "").toLowerCase();
+  const isVideo = item.category === "video" || (!item.category && item.mime_type?.startsWith("video/"));
+  const isGif = !isVideo && (subtype === "gif" || item.mime_type?.toLowerCase() === "image/gif");
+  const isRaw = !isVideo && subtype === "raw";
+  const isFav = Boolean(item.is_favorite) || favoritesStore.isFavorite(item.id);
 
   const handleClick = (e) => {
     if (e.target.closest("button")) return;
@@ -1429,11 +1523,21 @@ function PhotoTile({
         </button>
       </div>
 
-      {/* Video Duration Badge: bottom-left, semi-transparent Ink background, white monospace text, 2px radius */}
+      {/* Video Duration / Format Badge */}
       {isVideo && (
         <div className="absolute bottom-1.5 left-1.5 flex items-center gap-1 bg-ink/75 text-sheet text-[10px] font-mono tabular-nums px-1.5 py-0.5 rounded-[2px] backdrop-blur-sm pointer-events-none">
           <Play className="w-2.5 h-2.5 fill-current text-sheet" />
-          <span>{formatDuration(item.duration_seconds) || "Video"}</span>
+          <span>{formatDuration(item.duration_seconds) || (subtype === "video_note" ? "Note" : "Video")}</span>
+        </div>
+      )}
+      {isGif && (
+        <div className="absolute bottom-1.5 left-1.5 bg-ink/75 text-sheet text-[10px] font-mono font-semibold tracking-wide px-1.5 py-0.5 rounded-[2px] backdrop-blur-sm pointer-events-none">
+          GIF
+        </div>
+      )}
+      {isRaw && (
+        <div className="absolute bottom-1.5 left-1.5 bg-ink/75 text-sheet text-[10px] font-mono font-semibold tracking-wide px-1.5 py-0.5 rounded-[2px] backdrop-blur-sm pointer-events-none">
+          RAW
         </div>
       )}
     </m.div>

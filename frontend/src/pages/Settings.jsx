@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from "react";
 import { useParams, useNavigate, Link } from "react-router-dom";
 import { useAuth } from "../lib/auth-context";
-import { driveApi, authApi, importApi, statsApi, sessionsApi } from "../lib/api";
+import { driveApi, authApi, importApi, statsApi, sessionsApi, devicesApi } from "../lib/api";
 import { FEATURES, calculateStorageBreakdown, normalizeServerStorageStats } from "../lib/features";
 import { preferencesStore } from "../lib/preferences";
 import { messages } from "../lib/messages";
@@ -67,6 +67,11 @@ export default function Settings() {
   const [sessions, setSessions] = useState([]);
   const [isSessionsLoading, setIsSessionsLoading] = useState(false);
   const [revokingSessionId, setRevokingSessionId] = useState(null);
+
+  // Connected mobile devices state
+  const [devices, setDevices] = useState([]);
+  const [isDevicesLoading, setIsDevicesLoading] = useState(false);
+  const [disconnectingDeviceId, setDisconnectingDeviceId] = useState(null);
 
   // Confirmation dialogs
   const [confirmDialog, setConfirmDialog] = useState({
@@ -153,7 +158,36 @@ export default function Settings() {
     if (activeTab === "security" && FEATURES.ENABLE_BACKEND_SESSIONS) {
       loadActiveSessions();
     }
+    if (activeTab === "devices" && FEATURES.ENABLE_MOBILE_DEVICES_SYNC) {
+      loadConnectedDevices();
+    }
   }, [activeTab]);
+
+  const loadConnectedDevices = async () => {
+    if (!FEATURES.ENABLE_MOBILE_DEVICES_SYNC) return;
+    setIsDevicesLoading(true);
+    try {
+      const res = await devicesApi.list();
+      setDevices(res.devices || []);
+    } catch {
+      showNotice("Failed to load connected devices.");
+    } finally {
+      setIsDevicesLoading(false);
+    }
+  };
+
+  const handleDisconnectDevice = async (deviceId) => {
+    setDisconnectingDeviceId(deviceId);
+    try {
+      await devicesApi.disconnect(deviceId);
+      setDevices((prev) => prev.filter((d) => d.id !== deviceId));
+      showNotice("Device disconnected.");
+    } catch {
+      showNotice("Failed to disconnect device.");
+    } finally {
+      setDisconnectingDeviceId(null);
+    }
+  };
 
   const handleRevokeSession = async (sessionId) => {
     setRevokingSessionId(sessionId);
@@ -765,14 +799,22 @@ export default function Settings() {
                     Index existing Telegram channels, groups, or Saved Messages into TeleVault without downloading or re-uploading.
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setShowImportWizard(true)}
-                  className="px-3.5 py-1.5 bg-tv-ink text-tv-sheet rounded text-xs font-medium hover:opacity-90 transition-opacity flex items-center gap-1.5 shadow-sm"
-                >
-                  <DownloadCloud className="w-3.5 h-3.5" />
-                  <span>Connect Channel</span>
-                </button>
+                <div className="flex items-center gap-2">
+                  <a
+                    href="/sync"
+                    className="px-3 py-1.5 border border-tv-rule bg-tv-sheet hover:bg-tv-fog rounded text-xs font-medium text-tv-ink transition-colors"
+                  >
+                    Open Sync center
+                  </a>
+                  <button
+                    type="button"
+                    onClick={() => setShowImportWizard(true)}
+                    className="px-3.5 py-1.5 bg-tv-ink text-tv-sheet rounded text-xs font-medium hover:opacity-90 transition-opacity flex items-center gap-1.5 shadow-sm"
+                  >
+                    <DownloadCloud className="w-3.5 h-3.5" />
+                    <span>Connect Channel</span>
+                  </button>
+                </div>
               </div>
 
               {/* Real-time Sync Progress Panel (full card) */}
@@ -1258,31 +1300,103 @@ export default function Settings() {
           {/* DEVICES TAB */}
           {activeTab === "devices" && (
             <section aria-labelledby="devices-heading" className="space-y-6">
-              <div>
-                <h2 id="devices-heading" className="text-sm font-semibold text-tv-ink">
-                  {messages.settings.devices.heading}
-                </h2>
-                <p className="text-xs text-tv-slate mt-0.5">
-                  {messages.settings.devices.description}
-                </p>
+              <div className="flex items-center justify-between">
+                <div>
+                  <h2 id="devices-heading" className="text-sm font-semibold text-tv-ink">
+                    {messages.settings.devices.heading}
+                  </h2>
+                  <p className="text-xs text-tv-slate mt-0.5">
+                    {messages.settings.devices.description}
+                  </p>
+                </div>
+                {FEATURES.ENABLE_MOBILE_DEVICES_SYNC && (
+                  <button
+                    type="button"
+                    onClick={loadConnectedDevices}
+                    disabled={isDevicesLoading}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs border border-tv-rule text-tv-slate hover:text-tv-ink rounded"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isDevicesLoading ? "animate-spin" : ""}`} />
+                    <span>Refresh</span>
+                  </button>
+                )}
               </div>
 
-              <div className="bg-tv-sheet border border-tv-rule rounded p-5 space-y-3">
+              <div className="bg-tv-sheet border border-tv-rule rounded p-5 space-y-4">
                 <div className="flex items-center gap-3">
                   <Smartphone className="w-5 h-5 text-tv-slate" />
                   <div>
                     <div className="text-xs font-medium text-tv-ink">Mobile App Synchronization</div>
                     <div className="text-[11px] text-tv-slate mt-0.5">
-                      Sync mobile photos and camera rolls directly to your private Telegram storage.
+                      Sync Android camera rolls directly to your private Telegram storage using SHA-256 deduplication.
                     </div>
                   </div>
                 </div>
 
-                <div className="p-4 bg-tv-fog/50 border border-tv-rule rounded text-xs text-tv-slate leading-relaxed">
-                  Mobile client synchronization API is documented in{" "}
-                  <code className="font-mono text-tv-ink">docs/BACKEND_GAPS.md</code> under endpoint{" "}
-                  <code className="font-mono text-tv-ink">GET /api/devices</code>.
-                </div>
+                {FEATURES.ENABLE_MOBILE_DEVICES_SYNC ? (
+                  isDevicesLoading ? (
+                    <div className="p-4 bg-tv-fog/50 border border-tv-rule rounded text-xs text-tv-slate">
+                      Loading connected Android devices...
+                    </div>
+                  ) : devices.length === 0 ? (
+                    <div className="p-4 bg-tv-fog/50 border border-tv-rule rounded text-xs text-tv-slate leading-relaxed">
+                      No mobile devices paired yet. Sign in using the{" "}
+                      <span className="font-medium text-tv-ink">TeleVault Android app</span> with your backend URL and Telegram account to start automatic camera roll backup.
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      {devices.map((dev) => (
+                        <div
+                          key={dev.id}
+                          className="p-3.5 bg-tv-fog/50 border border-tv-rule rounded flex items-center justify-between text-xs"
+                        >
+                          <div className="flex items-center gap-3 min-w-0">
+                            <Smartphone className="w-4 h-4 text-tv-slate shrink-0" />
+                            <div className="min-w-0">
+                              <div className="font-medium text-tv-ink flex items-center gap-2 flex-wrap">
+                                <span className="truncate">{dev.name || dev.model}</span>
+                                <span className="px-1.5 py-0.2 text-[10px] font-medium bg-tv-ink text-tv-sheet rounded uppercase">
+                                  {dev.platform || "android"}
+                                </span>
+                                <span
+                                  className={`px-1.5 py-0.2 text-[10px] rounded border ${
+                                    dev.auto_backup_enabled
+                                      ? "border-emerald-300 text-emerald-700 bg-emerald-50"
+                                      : "border-tv-rule text-tv-slate"
+                                  }`}
+                                >
+                                  {dev.auto_backup_enabled ? "Auto-Backup ON" : "Auto-Backup Paused"}
+                                </span>
+                              </div>
+                              <div className="text-[11px] text-tv-slate mt-0.5">
+                                {dev.last_sync_at
+                                  ? `Last synced ${formatDateWithPref(dev.last_sync_at, preferences.dateFormat)}`
+                                  : "Connected • Waiting for first sync"}
+                                {typeof dev.pending_sync_count === "number" && dev.pending_sync_count > 0
+                                  ? ` • ${dev.pending_sync_count} pending items`
+                                  : ""}
+                              </div>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={disconnectingDeviceId === dev.id}
+                            onClick={() => handleDisconnectDevice(dev.id)}
+                            className="ml-3 px-2.5 py-1 text-[11px] border border-tv-rule text-red-600 hover:bg-red-50 rounded disabled:opacity-50 shrink-0"
+                          >
+                            {disconnectingDeviceId === dev.id ? "Removing..." : "Disconnect"}
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )
+                ) : (
+                  <div className="p-4 bg-tv-fog/50 border border-tv-rule rounded text-xs text-tv-slate leading-relaxed">
+                    Mobile client synchronization API is documented in{" "}
+                    <code className="font-mono text-tv-ink">docs/BACKEND_GAPS.md</code> under endpoint{" "}
+                    <code className="font-mono text-tv-ink">GET /api/devices</code>.
+                  </div>
+                )}
               </div>
             </section>
           )}

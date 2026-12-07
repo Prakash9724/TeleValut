@@ -3,6 +3,8 @@ import { Link, useLocation, useNavigate } from "react-router-dom";
 import {
   HardDrive,
   Image as ImageIcon,
+  FileText,
+  RefreshCw,
   Clock,
   Star,
   Share2,
@@ -189,6 +191,8 @@ export function AppShell({
   const navItems = [
     { label: "My files", href: "/drive", icon: HardDrive },
     { label: "Photos", href: "/photos", icon: ImageIcon },
+    { label: "Documents", href: "/documents", icon: FileText },
+    { label: "Sync & Backup", href: "/sync", icon: RefreshCw },
     { label: "Recent", href: "/recent", icon: Clock },
     { label: "Favorites", href: "/favorites", icon: Star },
     { label: "Shared", href: "/shared", icon: Share2 },

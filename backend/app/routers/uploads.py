@@ -46,6 +46,7 @@ from app.services.telegram_client import (
 )
 from app.services.sse_manager import sse_manager
 from app.services.audit import audit
+from app.services.classifier import classify
 
 logger = logging.getLogger("televault.uploads")
 router = APIRouter(prefix="/uploads", tags=["uploads"])
@@ -415,6 +416,23 @@ async def complete_upload(
         file_name_db = opaque_name if is_locked_file else info["file_name"]
         file_mime_db = "application/octet-stream" if is_locked_file else info["mime_type"]
 
+        magic_bytes = None
+        if not is_locked_file and os.path.exists(temp_path):
+            try:
+                with open(temp_path, "rb") as fh:
+                    magic_bytes = fh.read(64)
+            except OSError:
+                magic_bytes = None
+
+        if is_locked_file:
+            file_cat, file_sub = "other", "other"
+        else:
+            file_cat, file_sub = classify(
+                mime=file_mime_db,
+                filename=file_name_db,
+                magic_bytes=magic_bytes,
+            )
+
         healed_resp = None
         new_file_resp = None
 
@@ -464,6 +482,8 @@ async def complete_upload(
                     name=file_name_db,
                     size=info["total_size"],
                     mime_type=file_mime_db,
+                    category=file_cat,
+                    subtype=file_sub,
                     sha256=info["sha256"],
                     tg_message_id=first_msg_id,
                     tg_channel_id=storage_channel_id,
@@ -551,11 +571,20 @@ async def complete_upload(
                 with SessionLocal() as bg_db:
                     f = bg_db.query(FileModel).filter(FileModel.id == _bg_file_id).first()
                     if f:
-                        for k, v in meta.items():
-                            if hasattr(f, k) and v is not None:
-                                setattr(f, k, v)
-                        f.thumbnail_status = meta.get("thumbnail_status", "ready")
-                        f.has_thumbnail = meta.get("has_thumbnail", True)
+                        if meta.get("thumbnail_status") == "failed":
+                            f.thumbnail_status = "failed"
+                            f.has_thumbnail = False
+                            f.thumbnail_last_error = (meta.get("thumbnail_last_error") or "Thumbnail generation failed")[:500]
+                            f.thumbnail_attempts = (f.thumbnail_attempts or 0) + 1
+                            if meta.get("duration_seconds") is not None:
+                                f.duration_seconds = meta.get("duration_seconds")
+                        else:
+                            for k, v in meta.items():
+                                if hasattr(f, k) and v is not None:
+                                    setattr(f, k, v)
+                            f.thumbnail_status = meta.get("thumbnail_status", "ready")
+                            f.has_thumbnail = meta.get("has_thumbnail", True)
+                            f.thumbnail_last_error = None
                         bg_db.commit()
 
                 # Build tiny_data_uri for the thumbnail.ready event

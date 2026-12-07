@@ -1,5 +1,5 @@
 import React, { useEffect, useRef } from "react";
-import { Folder, Download, Edit2, FolderInput, Trash2, Info, Eye, Star, Share2 } from "lucide-react";
+import { Folder, Download, Edit2, FolderInput, Trash2, Info, Eye, Star, Share2, Link2, FolderOpen } from "lucide-react";
 import { m, motionEasings } from "../lib/motion";
 
 export function ContextMenu({
@@ -10,12 +10,15 @@ export function ContextMenu({
   onDownload,
   onFavorite,
   onShare,
+  onCopyLink,
+  onShowInFolder,
   onRename,
   onMove,
   onDetails,
   onDelete,
   isFolder = false,
   isFavorite = false,
+  isOffline = false,
 }) {
   const menuRef = useRef(null);
 
@@ -115,15 +118,45 @@ export function ContextMenu({
 
       <button
         type="button"
+        disabled={isOffline}
         onClick={() => {
           onClose();
           onShare?.();
         }}
-        className="w-full flex items-center gap-2.5 px-3 py-1.5 hover:bg-fog text-left"
+        className="w-full flex items-center gap-2.5 px-3 py-1.5 hover:bg-fog text-left disabled:opacity-40"
       >
         <Share2 className="w-3.5 h-3.5 text-slate" />
         <span>Share...</span>
       </button>
+
+      {onCopyLink && (
+        <button
+          type="button"
+          disabled={isOffline}
+          onClick={() => {
+            onClose();
+            onCopyLink?.();
+          }}
+          className="w-full flex items-center gap-2.5 px-3 py-1.5 hover:bg-fog text-left disabled:opacity-40"
+        >
+          <Link2 className="w-3.5 h-3.5 text-slate" />
+          <span>Copy link</span>
+        </button>
+      )}
+
+      {onShowInFolder && (
+        <button
+          type="button"
+          onClick={() => {
+            onClose();
+            onShowInFolder?.();
+          }}
+          className="w-full flex items-center gap-2.5 px-3 py-1.5 hover:bg-fog text-left"
+        >
+          <FolderOpen className="w-3.5 h-3.5 text-slate" />
+          <span>Show in folder</span>
+        </button>
+      )}
 
       <button
         type="button"

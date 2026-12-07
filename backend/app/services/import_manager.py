@@ -36,6 +36,7 @@ from app.models.file_part import FilePart as FilePartModel
 from app.models.folder import Folder as FolderModel
 from app.models.import_job import ImportJob
 from app.models.import_source import ImportSource
+from app.models.sync import SyncRun
 from app.models.user import User
 from app.schemas.import_source import CategoryCount, ScanPreviewResponse
 from app.services.telegram_client import (
@@ -50,6 +51,8 @@ from app.services.thumbnail_worker import (
     schedule_thumbnail_generation,
 )
 from app.services.sse_manager import sse_manager
+from app.services.sync_service import batch_insert_sync_items
+from app.services.classifier import classify
 
 logger = logging.getLogger("televault.import_manager")
 
@@ -460,6 +463,7 @@ async def start_import_task(
 
     _import_jobs[job_id] = {
         "job_id": job_id,
+        "run_id": job_id,
         "user_id": user_id,
         "source_id": source_id,
         "status": "running",
@@ -473,14 +477,19 @@ async def start_import_task(
         "items_per_s": 0.0,
         "breakdown": {"photos": 0, "videos": 0, "documents": 0, "audio": 0, "voice_notes": 0},
         "current_file_name": None,
+        "active_items": [],
         "eta_seconds": None,
         "error_message": None,
         "_control": "run"  # "run", "pause", "cancel"
     }
 
-    # Persist initial ImportJob in DB
+    # Persist initial ImportJob + SyncRun in DB
+    source_label = "Telegram Channel"
     try:
         with SessionLocal() as db:
+            src_row = db.query(ImportSource).filter(ImportSource.id == source_id).first()
+            if src_row:
+                source_label = src_row.title
             existing_job = db.query(ImportJob).filter(ImportJob.id == job_id).first()
             if not existing_job:
                 db_job = ImportJob(
@@ -498,9 +507,22 @@ async def start_import_task(
                     items_per_s=0.0,
                 )
                 db.add(db_job)
-                db.commit()
+            existing_run = db.query(SyncRun).filter(SyncRun.id == job_id).first()
+            if not existing_run:
+                db.add(SyncRun(
+                    id=job_id,
+                    user_id=user_id,
+                    source=source_label,
+                    source_id=source_id,
+                    type="import",
+                    job_id=job_id,
+                    started_at=datetime.now(timezone.utc),
+                    status="running",
+                    phase="counting",
+                ))
+            db.commit()
     except Exception as db_err:
-        logger.warning(f"Could not persist initial ImportJob: {db_err}")
+        logger.warning(f"Could not persist initial ImportJob/SyncRun: {db_err}")
 
     try:
         # Phase A: Short DB session to read user/source configuration and existing records
@@ -602,7 +624,11 @@ async def start_import_task(
                     db_job.phase = "indexing"
                     db_job.total = effective_total
                     db_job.breakdown_json = json.dumps(breakdown_counts)
-                    db.commit()
+                db_run = db.query(SyncRun).filter(SyncRun.id == job_id).first()
+                if db_run:
+                    db_run.phase = "indexing"
+                    db_run.total_count = effective_total
+                db.commit()
         except Exception:
             pass
 
@@ -622,16 +648,20 @@ async def start_import_task(
         base_folder_name = f"Imported from {source_title}"
         batch_file_records: List[FileModel] = []
         batch_part_records: List[FilePartModel] = []
+        batch_sync_items: List[Dict[str, Any]] = []
         batch_thumb_ids: List[str] = []
         current_breakdown = {"photos": 0, "videos": 0, "documents": 0, "audio": 0, "voice_notes": 0}
+        kind_totals = {"photo": 0, "video": 0, "document": 0, "audio": 0, "other": 0}
 
         async def flush_batch():
-            nonlocal batch_file_records, batch_part_records, batch_thumb_ids, max_message_id
-            if not batch_file_records:
+            nonlocal batch_file_records, batch_part_records, batch_sync_items, batch_thumb_ids, max_message_id
+            if not batch_file_records and not batch_sync_items:
                 return
             with SessionLocal() as s_db:
-                s_db.add_all(batch_file_records)
-                s_db.add_all(batch_part_records)
+                if batch_file_records:
+                    s_db.add_all(batch_file_records)
+                if batch_part_records:
+                    s_db.add_all(batch_part_records)
                 src = s_db.query(ImportSource).filter(ImportSource.id == source_id).first()
                 if src:
                     src.last_synced_message_id = max_message_id
@@ -645,15 +675,32 @@ async def start_import_task(
                     db_job.items_per_s = _import_jobs[job_id]["items_per_s"]
                     db_job.last_message_id = max_message_id
                     db_job.current_file_name = _import_jobs[job_id]["current_file_name"]
+                db_run = s_db.query(SyncRun).filter(SyncRun.id == job_id).first()
+                if db_run:
+                    db_run.synced_count = _import_jobs[job_id]["imported"]
+                    db_run.skipped_count = _import_jobs[job_id]["skipped"]
+                    db_run.failed_count = _import_jobs[job_id]["errors"]
+                    db_run.bytes_total = _import_jobs[job_id]["bytes_indexed"]
+                    db_run.photo_count = kind_totals["photo"]
+                    db_run.video_count = kind_totals["video"]
+                    db_run.document_count = kind_totals["document"]
+                    db_run.audio_count = kind_totals["audio"]
+                    db_run.other_count = kind_totals["other"]
+                    db_run.items_per_s = _import_jobs[job_id]["items_per_s"]
+                    db_run.eta_seconds = _import_jobs[job_id]["eta_seconds"]
                 s_db.commit()
 
+            if batch_sync_items:
+                batch_insert_sync_items(batch_sync_items, batch_size=400)
+
             # Broadcast storage.changed so items appear LIVE in Drive & Photos while indexing!
-            await sse_manager.broadcast(user_id, "storage.changed", {
-                "type": "storage.changed",
-                "action": "import_batch",
-                "source_id": source_id,
-                "count": len(batch_file_records),
-            })
+            if batch_file_records:
+                await sse_manager.broadcast(user_id, "storage.changed", {
+                    "type": "storage.changed",
+                    "action": "import_batch",
+                    "source_id": source_id,
+                    "count": len(batch_file_records),
+                })
 
             # Enqueue thumbnails in batch to bounded worker queue (Priority 3 = IMPORT_BACKFILL)
             if batch_thumb_ids:
@@ -664,6 +711,7 @@ async def start_import_task(
 
             batch_file_records.clear()
             batch_part_records.clear()
+            batch_sync_items.clear()
             batch_thumb_ids.clear()
             await asyncio.sleep(0.01)
 
@@ -713,6 +761,12 @@ async def start_import_task(
             )
 
             is_compressed_photo = (cat == "photos" and not bool(msg.document))
+            tg_attrs = getattr(msg.document, "attributes", None) if msg.document else None
+            canon_cat, canon_sub = classify(
+                mime=mime,
+                filename=filename,
+                telegram_attributes=tg_attrs,
+            )
             file_id = str(uuid.uuid4())
 
             file_record = FileModel(
@@ -722,6 +776,8 @@ async def start_import_task(
                 name=filename,
                 size=size,
                 mime_type=mime,
+                category=canon_cat,
+                subtype=canon_sub,
                 sha256=None,
                 tg_message_id=msg.id,
                 tg_channel_id=tg_channel_id,
@@ -759,6 +815,34 @@ async def start_import_task(
             if doc_id:
                 doc_id_to_file_id[doc_id] = file_id
 
+            kind_bucket = canon_cat if canon_cat in ("photo", "video", "document", "audio") else "other"
+            kind_totals[kind_bucket] = kind_totals.get(kind_bucket, 0) + 1
+            batch_sync_items.append({
+                "run_id": job_id,
+                "user_id": user_id,
+                "file_id": file_id,
+                "file_ref": f"{tg_channel_id}:{msg.id}",
+                "name": filename,
+                "kind": canon_cat,
+                "size": size,
+                "status": "synced",
+                "processed_at": datetime.now(timezone.utc),
+            })
+
+            # Keep bounded sliding window of <= 20 active/recent items in memory (no unbounded array)
+            window = _import_jobs[job_id]["active_items"]
+            window.insert(0, {
+                "id": file_id,
+                "run_id": job_id,
+                "name": filename,
+                "kind": canon_cat,
+                "size": size,
+                "status": "processing",
+                "processed_at": datetime.now(timezone.utc).isoformat(),
+            })
+            if len(window) > 15:
+                del window[15:]
+
             _import_jobs[job_id]["imported"] += 1
             _import_jobs[job_id]["bytes_indexed"] = _import_jobs[job_id].get("bytes_indexed", 0) + size
             if cat in current_breakdown:
@@ -780,11 +864,15 @@ async def start_import_task(
                 await sse_manager.broadcast(user_id, "sync.counts", {
                     "type": "sync.counts",
                     "job_id": job_id,
+                    "run_id": job_id,
                     "source_id": source_id,
+                    "source": source_title,
+                    "sync_type": "import",
                     "phase": "indexing",
                     "total": effective_total,
                     "scanned": _import_jobs[job_id]["processed"],
                     "indexed": _import_jobs[job_id]["imported"],
+                    "remaining": rem_items,
                     "skipped": _import_jobs[job_id]["skipped"],
                     "failed": _import_jobs[job_id]["errors"],
                     "bytes_indexed": _import_jobs[job_id]["bytes_indexed"],
@@ -792,11 +880,12 @@ async def start_import_task(
                     "eta_seconds": round(eta, 1) if eta else None,
                     "breakdown": current_breakdown,
                     "current_file_name": filename,
+                    "active_items": list(_import_jobs[job_id]["active_items"][:20]),
                 })
                 last_broadcast_time = now_t
 
-            # Flush batch in 300 rows
-            if len(batch_file_records) >= 300:
+            # Flush batch in 400 rows (between 300 and 500)
+            if len(batch_file_records) >= 400:
                 await flush_batch()
 
         # Flush any trailing records
@@ -833,16 +922,35 @@ async def start_import_task(
                 db_job.skipped = _import_jobs[job_id]["skipped"]
                 db_job.failed = _import_jobs[job_id]["errors"]
                 db_job.bytes_indexed = _import_jobs[job_id]["bytes_indexed"]
+
+            db_run = db.query(SyncRun).filter(SyncRun.id == job_id).first()
+            if db_run:
+                final_status = "completed" if _import_jobs[job_id]["status"] != "cancelled" else "cancelled"
+                db_run.status = final_status
+                db_run.phase = "done" if final_status == "completed" else "indexing"
+                db_run.finished_at = datetime.now(timezone.utc)
+                db_run.total_count = max(effective_total, _import_jobs[job_id]["imported"])
+                db_run.synced_count = _import_jobs[job_id]["imported"]
+                db_run.skipped_count = _import_jobs[job_id]["skipped"]
+                db_run.failed_count = _import_jobs[job_id]["errors"]
+                db_run.bytes_total = _import_jobs[job_id]["bytes_indexed"]
+                db_run.photo_count = kind_totals["photo"]
+                db_run.video_count = kind_totals["video"]
+                db_run.document_count = kind_totals["document"]
+                db_run.audio_count = kind_totals["audio"]
+                db_run.other_count = kind_totals["other"]
             db.commit()
 
         if _import_jobs[job_id]["status"] != "cancelled":
             _import_jobs[job_id]["status"] = "completed"
             _import_jobs[job_id]["phase"] = "done"
+            _import_jobs[job_id]["active_items"] = []
 
             # Broadcast sync.done
             await sse_manager.broadcast(user_id, "sync.done", {
                 "type": "sync.done",
                 "job_id": job_id,
+                "run_id": job_id,
                 "source_id": source_id,
                 "total": effective_total,
                 "indexed": _import_jobs[job_id]["imported"],
@@ -864,6 +972,11 @@ async def start_import_task(
                 if db_job:
                     db_job.status = "failed"
                     db_job.error_message = str(e)
+                db_run = db.query(SyncRun).filter(SyncRun.id == job_id).first()
+                if db_run:
+                    db_run.status = "failed"
+                    db_run.finished_at = datetime.now(timezone.utc)
+                    db_run.error_summary = str(e)
                 db.commit()
         except Exception:
             pass
@@ -878,27 +991,53 @@ async def start_import_task(
 
 async def sync_channel_source(user: User, source: ImportSource, db: Optional[Session] = None) -> Dict[str, Any]:
     """Syncs new messages and marks missing messages without holding sessions across network calls."""
+    import time
+
+    run_id = str(uuid.uuid4())
+    started_at = datetime.now(timezone.utc)
+    with SessionLocal() as s_db:
+        s_db.add(SyncRun(
+            id=run_id,
+            user_id=user.id,
+            source=source.title,
+            source_id=source.id,
+            type="import",
+            started_at=started_at,
+            status="running",
+            phase="indexing",
+        ))
+        s_db.commit()
+
     client = await get_user_client(user)
     channel_peer = await get_channel_entity(client, user, source.tg_channel_id, source.access_hash)
 
     last_id = source.last_synced_message_id or 0
     new_files_imported = 0
+    bytes_total = 0
+    kind_totals = {"photo": 0, "video": 0, "document": 0, "audio": 0, "other": 0}
     folder_cache: Dict[str, str] = {}
     base_folder_name = f"Imported from {source.title}"
     max_id = last_id
+    last_broadcast_time = 0.0
 
     batch_file_records: List[FileModel] = []
     batch_part_records: List[FilePartModel] = []
+    batch_sync_items: List[Dict[str, Any]] = []
     batch_thumb_ids: List[str] = []
 
     async def flush_sync_batch():
-        nonlocal batch_file_records, batch_part_records, batch_thumb_ids
-        if not batch_file_records:
+        nonlocal batch_file_records, batch_part_records, batch_sync_items, batch_thumb_ids
+        if not batch_file_records and not batch_sync_items:
             return
         with SessionLocal() as s_db:
-            s_db.add_all(batch_file_records)
-            s_db.add_all(batch_part_records)
+            if batch_file_records:
+                s_db.add_all(batch_file_records)
+            if batch_part_records:
+                s_db.add_all(batch_part_records)
             s_db.commit()
+
+        if batch_sync_items:
+            batch_insert_sync_items(batch_sync_items, batch_size=400)
 
         if batch_thumb_ids:
             try:
@@ -907,6 +1046,7 @@ async def sync_channel_source(user: User, source: ImportSource, db: Optional[Ses
                 pass
         batch_file_records.clear()
         batch_part_records.clear()
+        batch_sync_items.clear()
         batch_thumb_ids.clear()
 
     # 1. Fetch existing message IDs in short session
@@ -943,6 +1083,8 @@ async def sync_channel_source(user: User, source: ImportSource, db: Optional[Ses
 
         file_id = str(uuid.uuid4())
         is_compressed_photo = (cat == "photos" and not bool(msg.document))
+        tg_attrs = getattr(msg.document, "attributes", None) if msg.document else None
+        canon_cat, canon_sub = classify(mime=mime, filename=filename, telegram_attributes=tg_attrs)
 
         file_record = FileModel(
             id=file_id,
@@ -951,6 +1093,8 @@ async def sync_channel_source(user: User, source: ImportSource, db: Optional[Ses
             name=filename,
             size=size,
             mime_type=mime,
+            category=canon_cat,
+            subtype=canon_sub,
             sha256=None,
             tg_message_id=msg.id,
             tg_channel_id=source.tg_channel_id,
@@ -982,11 +1126,40 @@ async def sync_channel_source(user: User, source: ImportSource, db: Optional[Ses
         )
         batch_part_records.append(file_part)
         new_files_imported += 1
+        bytes_total += size
+        kind_bucket = canon_cat if canon_cat in ("photo", "video", "document", "audio") else "other"
+        kind_totals[kind_bucket] += 1
+        batch_sync_items.append({
+            "run_id": run_id,
+            "user_id": user.id,
+            "file_id": file_id,
+            "file_ref": f"{source.tg_channel_id}:{msg.id}",
+            "name": filename,
+            "kind": canon_cat,
+            "size": size,
+            "status": "synced",
+            "processed_at": datetime.now(timezone.utc),
+        })
 
         if cat in ("photos", "videos"):
             batch_thumb_ids.append(file_id)
 
-        if len(batch_file_records) >= 200:
+        now_t = time.time()
+        if now_t - last_broadcast_time >= 0.25:
+            await sse_manager.broadcast(user.id, "sync.counts", {
+                "type": "sync.counts",
+                "run_id": run_id,
+                "source_id": source.id,
+                "source": source.title,
+                "sync_type": "import",
+                "phase": "indexing",
+                "indexed": new_files_imported,
+                "bytes_indexed": bytes_total,
+                "current_file_name": filename,
+            })
+            last_broadcast_time = now_t
+
+        if len(batch_file_records) >= 400:
             await flush_sync_batch()
 
     await flush_sync_batch()
@@ -1035,7 +1208,28 @@ async def sync_channel_source(user: User, source: ImportSource, db: Optional[Ses
             last_synced_at = src.last_synced_at
         else:
             last_synced_at = datetime.now(timezone.utc)
+        db_run = s_db.query(SyncRun).filter(SyncRun.id == run_id).first()
+        if db_run:
+            db_run.status = "completed"
+            db_run.phase = "done"
+            db_run.finished_at = datetime.now(timezone.utc)
+            db_run.total_count = new_files_imported
+            db_run.synced_count = new_files_imported
+            db_run.bytes_total = bytes_total
+            db_run.photo_count = kind_totals["photo"]
+            db_run.video_count = kind_totals["video"]
+            db_run.document_count = kind_totals["document"]
+            db_run.audio_count = kind_totals["audio"]
+            db_run.other_count = kind_totals["other"]
         s_db.commit()
+
+    await sse_manager.broadcast(user.id, "sync.done", {
+        "type": "sync.done",
+        "run_id": run_id,
+        "source_id": source.id,
+        "indexed": new_files_imported,
+        "bytes_indexed": bytes_total,
+    })
 
     return {
         "source_id": source.id,
@@ -1043,15 +1237,6 @@ async def sync_channel_source(user: User, source: ImportSource, db: Optional[Ses
         "missing_files_flagged": missing_files_flagged,
         "last_synced_message_id": max_id,
         "last_synced_at": last_synced_at,
-        "status": "success"
-    }
-
-    return {
-        "source_id": source.id,
-        "new_files_imported": new_files_imported,
-        "missing_files_flagged": missing_files_flagged,
-        "last_synced_message_id": max_id,
-        "last_synced_at": source.last_synced_at,
         "status": "success"
     }
 

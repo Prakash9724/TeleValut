@@ -184,8 +184,18 @@ export function useThumbnail(file, options = {}) {
             headers: { Authorization: `Bearer ${token}` },
           });
 
-          // If thumbnail endpoint returns 202 (generating) or 404, fallback to download
-          if (!res.ok) {
+          if (res.status === 202) {
+            throw Object.assign(new Error("Thumbnail pending"), { status: 202 });
+          }
+          if (res.status === 204 || res.headers.get("x-thumb-status") === "failed") {
+            if (!isCancelled) {
+              setIsLoading(false);
+              setError("Thumbnail unavailable");
+            }
+            return;
+          }
+          // Only fall back to /download for images (never download whole multi-hundred MB videos for a poster)
+          if (!res.ok && mimeType && mimeType.startsWith("image/")) {
             res = await fetch(`/api/files/${fileId}/download`, {
               signal,
               headers: { Authorization: `Bearer ${token}` },

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <cache-path name="shared_cache" path="." />
+    <cache-path name="viewer_cache" path="viewer_cache/" />
+    <files-path name="downloads" path="downloads/" />
+    <files-path name="offline_docs" path="offline_docs/" />
+</paths>

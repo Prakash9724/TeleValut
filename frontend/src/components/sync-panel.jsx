@@ -544,6 +544,13 @@ export function SyncPanel({
           >
             Hide panel
           </button>
+          <Link
+            to="/sync"
+            onClick={onClose}
+            className="px-3.5 h-8 border border-rule rounded-btn text-xs font-medium text-ink hover:bg-fog inline-flex items-center gap-1"
+          >
+            <span>Open Sync page</span>
+          </Link>
         </div>
       )}
     </div>

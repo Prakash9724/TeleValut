@@ -1,4 +1,5 @@
 import asyncio
+import ctypes
 from datetime import datetime, timedelta, timezone
 import logging
 import os
@@ -7,7 +8,7 @@ import tempfile
 import time
 from typing import Any, Dict, List, Optional, Set
 import aiofiles
-from telethon.tl.types import PhotoStrippedSize
+from telethon.tl.types import DocumentAttributeVideo, PhotoStrippedSize
 from sqlalchemy import func, or_
 from app.config import get_settings
 from app.database import SessionLocal
@@ -19,7 +20,38 @@ from app.services.telegram_client import (
     get_user_client_from_session,
     resolve_channel_peer,
 )
-from app.services.thumbnail_generator import generate_thumbnails, get_thumbnail_path
+from app.services.thumbnail_generator import (
+    extract_video_frame_and_duration,
+    generate_thumbnails,
+    get_thumbnail_path,
+)
+
+def _build_sparse_head_tail_file(sparse_path: str, head_path: str, tail_path: str, tail_offset: int) -> None:
+    """Writes head at offset 0 and tail at tail_offset in a sparse file to avoid allocating large gaps."""
+    with open(sparse_path, "wb") as out:
+        if os.name == "nt":
+            try:
+                import msvcrt
+                FSCTL_SET_SPARSE = 0x000900C4
+                handle = msvcrt.get_osfhandle(out.fileno())
+                returned = ctypes.c_ulong(0)
+                ctypes.windll.kernel32.DeviceIoControl(handle, FSCTL_SET_SPARSE, None, 0, None, 0, ctypes.byref(returned), None)
+            except Exception:
+                pass
+        with open(head_path, "rb") as f_head:
+            shutil.copyfileobj(f_head, out, length=512 * 1024)
+        out.seek(tail_offset)
+        with open(tail_path, "rb") as f_tail:
+            shutil.copyfileobj(f_tail, out, length=512 * 1024)
+
+
+# Retry schedule: 1h, 6h, 24h, 24h (max 5 total attempts)
+RETRY_DELAY_SECONDS_BY_ATTEMPT = {
+    1: 3600,
+    2: 21600,
+    3: 86400,
+    4: 86400,
+}
 
 logger = logging.getLogger("televault.thumbnail_worker")
 settings = get_settings()
@@ -126,7 +158,7 @@ def _process_local_file_sync(file_id: str, local_path: str, mime_type: Optional[
     with SessionLocal() as db:
         f = db.query(FileModel).filter(FileModel.id == file_id).first()
         if f:
-            if success:
+            if success and meta.get("thumbnail_status") != "failed":
                 for k, v in meta.items():
                     if hasattr(f, k) and v is not None:
                         setattr(f, k, v)
@@ -167,10 +199,19 @@ def _process_local_file_sync(file_id: str, local_path: str, mime_type: Optional[
                 except Exception as sse_err:
                     logger.debug(f"Local thumbnail ready broadcast error: {sse_err}")
             else:
+                reason = meta.get("thumbnail_last_error") or err_str or "Unknown error"
+                attempts_now = f.thumbnail_attempts or 1
                 f.thumbnail_status = "failed"
-                f.thumbnail_last_error = err_str[:500] if err_str else "Unknown error"
-                delay = min(3600, (2 ** (f.thumbnail_attempts or 1)) * 10)
-                f.thumbnail_next_retry_at = datetime.now(timezone.utc) + timedelta(seconds=delay)
+                f.has_thumbnail = False
+                f.thumbnail_last_error = str(reason)[:500]
+                if meta.get("duration_seconds") is not None and f.duration_seconds is None:
+                    f.duration_seconds = meta.get("duration_seconds")
+                delay = RETRY_DELAY_SECONDS_BY_ATTEMPT.get(attempts_now)
+                f.thumbnail_next_retry_at = (
+                    datetime.now(timezone.utc) + timedelta(seconds=delay)
+                    if delay and attempts_now < 5
+                    else None
+                )
             db.commit()
 
 
@@ -273,23 +314,68 @@ async def process_telegram_file_thumbnails(file_id: str, priority_level: int = 3
                     logger.debug(f"Failed to fetch native TG thumbnail: {te}")
 
             # 3. Fallback:
+            is_vid = mime.startswith("video/") or os.path.splitext(file_info.get("name") or "")[1].lower() in (
+                ".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".3gp", ".mpeg", ".mpg", ".ts"
+            )
             if not downloaded_dest or not os.path.exists(downloaded_dest):
-                if mime.startswith("video/"):
-                    # For videos without native thumbs: stream only first 3MB chunk instead of whole file
-                    temp_video = os.path.join(temp_dir, "video_head.mp4")
-                    chunk_limit = 3 * 1024 * 1024
+                if is_vid:
+                    ext = os.path.splitext(file_info.get("name") or "")[1].lower() or ".mp4"
+                    file_size = getattr(getattr(msg, "document", None), "size", None) or getattr(getattr(msg, "file", None), "size", 0) or 0
+                    # (b.1) Try partial download: first 8 MB
+                    temp_head = os.path.join(temp_dir, f"video_head{ext}")
+                    head_limit = 8 * 1024 * 1024
                     downloaded_bytes = 0
                     try:
-                        async with aiofiles.open(temp_video, "wb") as f_out:
-                            async for chunk in client.iter_download(msg.media, offset=0, limit=chunk_limit, chunk_size=512 * 1024):
+                        async with aiofiles.open(temp_head, "wb") as f_out:
+                            async for chunk in client.iter_download(msg.media, offset=0, limit=head_limit, chunk_size=512 * 1024):
                                 await f_out.write(chunk)
                                 downloaded_bytes += len(chunk)
-                                if downloaded_bytes >= chunk_limit:
+                                if downloaded_bytes >= head_limit:
                                     break
-                        if os.path.exists(temp_video) and os.path.getsize(temp_video) > 1024:
-                            downloaded_dest = temp_video
+                        if os.path.exists(temp_head) and os.path.getsize(temp_head) > 1024:
+                            test_frame = os.path.join(temp_dir, "probe_head.jpg")
+                            ok, _, _, _, _, head_err = await asyncio.to_thread(
+                                extract_video_frame_and_duration, temp_head, test_frame
+                            )
+                            if ok:
+                                downloaded_dest = temp_head
+                            else:
+                                logger.info(f"Head 8MB extraction failed for {file_id} ({head_err}); checking tail/full fallback")
+                                # (b.2) moov-at-end fallback: fetch last 8 MB if larger than 8 MB
+                                if file_size > head_limit:
+                                    tail_offset = max(0, file_size - head_limit)
+                                    temp_tail = os.path.join(temp_dir, f"video_tail{ext}")
+                                    tail_bytes = 0
+                                    async with aiofiles.open(temp_tail, "wb") as f_tail:
+                                        async for chunk in client.iter_download(msg.media, offset=tail_offset, limit=head_limit, chunk_size=512 * 1024):
+                                            await f_tail.write(chunk)
+                                            tail_bytes += len(chunk)
+                                            if tail_bytes >= head_limit:
+                                                break
+                                    # Assemble sparse [0..8MB] + [tail_offset..EOF] so moov-at-end points to head keyframes without full download
+                                    temp_sparse = os.path.join(temp_dir, f"video_sparse{ext}")
+                                    await asyncio.to_thread(_build_sparse_head_tail_file, temp_sparse, temp_head, temp_tail, tail_offset)
+                                    test_sparse_frame = os.path.join(temp_dir, "probe_sparse.jpg")
+                                    sparse_ok, _, _, _, _, sparse_err = await asyncio.to_thread(
+                                        extract_video_frame_and_duration, temp_sparse, test_sparse_frame
+                                    )
+                                    if sparse_ok:
+                                        downloaded_dest = temp_sparse
+                                    elif file_size <= 500 * 1024 * 1024:
+                                        full_path = os.path.join(temp_dir, f"video_full{ext}")
+                                        full_res = await client.download_media(msg, file=full_path)
+                                        if full_res and os.path.exists(full_res):
+                                            downloaded_dest = full_res
+                                    else:
+                                        raise ValueError(
+                                            f"moov atom not at start ({sparse_err or head_err or 'unreadable header'}) and file > 500 MB cap"
+                                        )
+                                else:
+                                    # File <= 8 MB total was already downloaded in full and failed
+                                    downloaded_dest = temp_head
                     except Exception as ve:
-                        logger.warning(f"Video chunk stream failed: {ve}")
+                        logger.warning(f"Video chunk/fallback stream failed for {file_id}: {ve}")
+                        raise
 
                 elif mime.startswith("image/"):
                     # For images without thumbs: limit download to 25MB
@@ -299,6 +385,18 @@ async def process_telegram_file_thumbnails(file_id: str, priority_level: int = 3
                         downloaded_dest = await client.download_media(msg, file=target_dest)
                     else:
                         logger.warning(f"Skipping download of oversized image: {file_size} bytes")
+
+                elif mime == "application/pdf" or (file_info.get("name") or "").lower().endswith(".pdf"):
+                    # Render page 1 of PDF when <= 50MB
+                    file_size = getattr(getattr(msg, "file", None), "size", 0) or 0
+                    if file_size <= 50 * 1024 * 1024:
+                        pdf_name = file_info["name"] or "document.pdf"
+                        if not pdf_name.lower().endswith(".pdf"):
+                            pdf_name += ".pdf"
+                        target_dest = os.path.join(temp_dir, pdf_name)
+                        downloaded_dest = await client.download_media(msg, file=target_dest)
+                    else:
+                        logger.warning(f"Skipping thumbnail download of oversized PDF: {file_size} bytes")
 
             return downloaded_dest
 
@@ -310,22 +408,53 @@ async def process_telegram_file_thumbnails(file_id: str, priority_level: int = 3
             priority=dl_priority
         )
 
+        # Capture native Telegram video attributes (duration/dimensions) even if tg_thumb was used
+        tg_video_attrs: Dict[str, Any] = {}
+        if getattr(msg, "document", None):
+            for attr in getattr(msg.document, "attributes", []) or []:
+                if isinstance(attr, DocumentAttributeVideo):
+                    if getattr(attr, "duration", None):
+                        tg_video_attrs["duration_seconds"] = float(attr.duration)
+                    if getattr(attr, "w", None) and getattr(attr, "h", None):
+                        tg_video_attrs["width"] = int(attr.w)
+                        tg_video_attrs["height"] = int(attr.h)
+                    break
+
         if downloaded_path and os.path.exists(downloaded_path):
             # 4. CPU/Image processing: Run Pillow / FFmpeg in thread pool
+            # Notice: when downloaded_path is fast tg_thumb.jpg, pass image/jpeg so Pillow decodes it cleanly
+            derive_mime = "image/jpeg" if os.path.basename(downloaded_path) == "tg_thumb.jpg" else file_info["mime_type"]
             meta = await asyncio.to_thread(
                 generate_thumbnails,
                 downloaded_path,
                 file_info["id"],
-                file_info["mime_type"]
+                derive_mime
             )
-            success = True
+            for k, v in tg_video_attrs.items():
+                if meta.get(k) is None:
+                    meta[k] = v
+            if meta.get("thumbnail_status") == "failed":
+                last_error = meta.get("thumbnail_last_error") or "Thumbnail generation failed"
+                success = False
+            else:
+                success = True
         else:
-            # File has no thumbnail capability (e.g. document/archive without native thumbs)
-            meta = {
-                "has_thumbnail": False,
-                "thumbnail_status": "ready",
-            }
-            success = True
+            is_vid_or_img = (
+                (file_info.get("mime_type") or "").startswith(("video/", "image/"))
+                or os.path.splitext(file_info.get("name") or "")[1].lower() in (
+                    ".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".3gp"
+                )
+            )
+            if is_vid_or_img:
+                last_error = "No thumbnail or playable media header retrieved from Telegram"
+                success = False
+            else:
+                # Non-media file has no thumbnail capability
+                meta = {
+                    "has_thumbnail": False,
+                    "thumbnail_status": "ready",
+                }
+                success = True
 
     except Exception as e:
         last_error = str(e)
@@ -369,10 +498,16 @@ async def process_telegram_file_thumbnails(file_id: str, priority_level: int = 3
                     logger.debug(f"Thumbnail ready broadcast error: {sse_err}")
             else:
                 f.thumbnail_status = "failed"
-                f.thumbnail_last_error = (last_error or "Unknown failure")[:500]
-                # Exponential backoff: 2^attempts * 10 seconds (e.g. 20s, 40s, 80s, 160s, 320s)
-                delay_sec = min(3600, (2 ** file_info["attempts"]) * 10)
-                f.thumbnail_next_retry_at = datetime.now(timezone.utc) + timedelta(seconds=delay_sec)
+                f.has_thumbnail = False
+                f.thumbnail_last_error = (last_error or meta.get("thumbnail_last_error") or "Unknown failure")[:500]
+                if meta.get("duration_seconds") is not None and f.duration_seconds is None:
+                    f.duration_seconds = meta.get("duration_seconds")
+                delay_sec = RETRY_DELAY_SECONDS_BY_ATTEMPT.get(file_info["attempts"])
+                f.thumbnail_next_retry_at = (
+                    datetime.now(timezone.utc) + timedelta(seconds=delay_sec)
+                    if delay_sec and file_info["attempts"] < 5
+                    else None
+                )
                 db.commit()
     # Session is completely closed and connection returned to pool here!
 
@@ -512,12 +647,56 @@ def get_backfill_status() -> dict:
     return get_thumbnail_status_counts()
 
 
-async def run_backfill_job(user_id: int):
+def get_video_backfill_dry_run(user_id: int) -> Dict[str, Any]:
+    """Counts videos for user needing thumbnail generation or recovery."""
     with SessionLocal() as db:
-        files = db.query(FileModel.id).filter(
+        videos_needed = (
+            db.query(func.count(FileModel.id))
+            .filter(
+                FileModel.user_id == user_id,
+                FileModel.deleted_at == None,
+                FileModel.is_locked == False,
+                or_(FileModel.category == "video", FileModel.mime_type.like("video/%")),
+                or_(FileModel.thumbnail_status != "ready", FileModel.has_thumbnail == False),
+            )
+            .scalar()
+            or 0
+        )
+    return {
+        "videos_needing_thumbnails": int(videos_needed),
+        "message": f"{int(videos_needed)} videos need thumbnails",
+    }
+
+
+async def run_backfill_job(user_id: int, include_failed: bool = True, videos_only: bool = False) -> Dict[str, Any]:
+    """Enqueues all pending/missing files (newest/visible first) at low priority with SSE progress."""
+    with SessionLocal() as db:
+        q = db.query(FileModel).filter(
             FileModel.user_id == user_id,
             FileModel.deleted_at == None,
-            FileModel.thumbnail_status != "ready"
-        ).all()
-        fids = [f[0] for f in files]
-    await enqueue_thumbnails_batch(fids, priority=3)
+            FileModel.is_locked == False,
+            or_(FileModel.thumbnail_status != "ready", FileModel.has_thumbnail == False),
+        )
+        if videos_only:
+            q = q.filter(or_(FileModel.category == "video", FileModel.mime_type.like("video/%")))
+        rows = q.order_by(func.coalesce(FileModel.taken_at, FileModel.created_at).desc()).all()
+        fids = []
+        for f in rows:
+            if include_failed and f.thumbnail_status == "failed":
+                f.thumbnail_status = "pending"
+                f.thumbnail_attempts = 0
+                f.thumbnail_next_retry_at = None
+            fids.append(f.id)
+        db.commit()
+
+    enqueued = await enqueue_thumbnails_batch(fids, priority=3)
+    try:
+        from app.services.sse_manager import sse_manager
+        await sse_manager.broadcast(user_id, "thumbnail.progress", {
+            "type": "thumbnail.progress",
+            "queued": enqueued,
+            "total": len(fids),
+        })
+    except Exception:
+        pass
+    return {"queued": enqueued, "total": len(fids)}
